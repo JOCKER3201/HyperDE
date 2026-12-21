@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JOCKER3201 <58137709+JOCKER3201@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 17:21:40 +0100
+Subject: [PATCH] Keep a workspace a monitor shows in the occupied-only list
+
+With "Show occupied workspaces only" the switcher kept an empty workspace
+only while it had focus. When a focused layer such as the launcher lets go
+of the keyboard, Hyprland gives focus to the last window, possibly on
+another monitor, and straight back to the monitor under the pointer. For
+that moment an empty workspace shown on the first monitor dropped out of
+the list and came back with its appear animation. A workspace that a
+monitor shows now stays listed even when it is empty.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ quickshell/Common/WorkspaceModel.js | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/quickshell/Common/WorkspaceModel.js b/quickshell/Common/WorkspaceModel.js
+index 20b4558bf..6fccb9987 100644
+--- a/quickshell/Common/WorkspaceModel.js
++++ b/quickshell/Common/WorkspaceModel.js
+@@ -250,7 +250,11 @@ function hyprlandListedWorkspaces(raw, screenName, followFocus, occupiedOnly) {
+     if (!occupiedOnly)
+         return workspaces.map(hyprlandRecord);
+     const currentKey = hyprlandCurrentId(raw, screenName, followFocus);
+-    return workspaces.filter(ws => hyprlandKey(ws) === currentKey || hyprlandWorkspaceOccupied(raw.toplevels, ws)).map(hyprlandRecord);
++    // A workspace a monitor shows stays listed even when empty. When a focused layer lets go
++    // of the keyboard, Hyprland hands focus to the last window, possibly on another monitor,
++    // and straight back; keying on the focused workspace alone dropped and re-added it.
++    const shown = new Set((raw.monitors || []).map(monitor => hyprlandKey(monitor.activeWorkspace)).filter(key => key !== ""));
++    return workspaces.filter(ws => hyprlandKey(ws) === currentKey || shown.has(hyprlandKey(ws)) || hyprlandWorkspaceOccupied(raw.toplevels, ws)).map(hyprlandRecord);
+ }
+ 
+ function hyprlandRuleIds(workspaceString) {

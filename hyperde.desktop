@@ -1,0 +1,6 @@
+[Desktop Entry]
+Name=HyperDE
+Comment=Hyprland with its desktop shell, started and looked after by HyperDE
+Exec=hyperde
+Type=Application
+DesktopNames=Hyprland

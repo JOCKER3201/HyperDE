@@ -1,0 +1,280 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JOCKER3201 <58137709+JOCKER3201@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:39:38 +0100
+Subject: [PATCH] Add a fullscreen launcher option
+
+With "Fullscreen" on (Launcher > Appearance) the launcher fills the space
+the bars, the frame and the docks leave free instead of using a fixed size.
+A connected launcher that emerges from a dock edge retracts that dock and
+covers its space too. Grids keep the tile size of the chosen launcher size
+and gain columns, and keyboard navigation uses the same column count. The
+spotlight bar and dmenu mode keep their own size, the arc extender is off
+for a fullscreen launcher, and the edge hover zone spans the whole edge.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ quickshell/Common/SettingsData.qml            |  1 +
+ quickshell/Common/settings/ConfigProfiles.js  |  2 +-
+ quickshell/Common/settings/SettingsSpec.js    |  3 ++
+ quickshell/Modals/DLauncherV2/Controller.qml  |  8 +++--
+ .../DLauncherV2/DLauncherV2ModalHost.qml      | 34 +++++++++++++++++--
+ .../Modals/DLauncherV2/LauncherContent.qml    |  1 +
+ .../Modals/DLauncherV2/NavigationHelpers.js   | 22 +++++++-----
+ .../Modules/Frame/FrameLauncherHoverZone.qml  |  4 +--
+ quickshell/Modules/Settings/LauncherTab.qml   | 10 ++++++
+ 9 files changed, 68 insertions(+), 17 deletions(-)
+
+diff --git a/quickshell/Common/SettingsData.qml b/quickshell/Common/SettingsData.qml
+index 98ef3476d..48acca685 100644
+--- a/quickshell/Common/SettingsData.qml
++++ b/quickshell/Common/SettingsData.qml
+@@ -533,6 +533,7 @@ Singleton {
+     property bool umbrielOverviewOverlayEnabled: Spec.SPEC.umbrielOverviewOverlayEnabled.def
+     property string umbrielOverviewLauncherStyle: Spec.SPEC.umbrielOverviewLauncherStyle.def
+     property string dankLauncherV2Size: Spec.SPEC.dankLauncherV2Size.def
++    property bool dankLauncherV2Fullscreen: Spec.SPEC.dankLauncherV2Fullscreen.def
+     property bool dankLauncherV2ShowSourceBadges: Spec.SPEC.dankLauncherV2ShowSourceBadges.def
+     property bool dankLauncherV2ShowAppIcons: Spec.SPEC.dankLauncherV2ShowAppIcons.def
+     property bool dankLauncherV2ShowAppDescriptions: Spec.SPEC.dankLauncherV2ShowAppDescriptions.def
+diff --git a/quickshell/Common/settings/ConfigProfiles.js b/quickshell/Common/settings/ConfigProfiles.js
+index be53e0c26..91263bd2d 100644
+--- a/quickshell/Common/settings/ConfigProfiles.js
++++ b/quickshell/Common/settings/ConfigProfiles.js
+@@ -50,7 +50,7 @@ var SETTINGS_MAP = {
+     date_time: ["clockFormat", "showSeconds", "padHours12Hour", "lockDateFormat", "firstDayOfWeek", "showWeekNumber", "clockDateFormat", "showAmPm"],
+     weather: ["weatherProviders", "weatherEnabled", "useFahrenheit", "windSpeedUnit", "useAutoLocation"],
+     lock_screen: ["lockScreenBlurInactiveBackground", "lockScreenBlurStrength", "lockScreenScrimOpacity", "lockScreenAnimations", "lockScreenWidgetInstances", "lockScreenShowPowerActions", "lockScreenShowProfileImage", "lockScreenShowWeather", "lockScreenFontFamily", "lockScreenVideoEnabled", "lockScreenVideoCycling"],
+-    launcher: ["browserPickerViewMode", "appPickerViewMode", "sortAppsAlphabetically", "appLauncherGridColumns", "appLauncherIconColumns", "rememberLastQuery", "rememberLastMode", "spotlightSectionViewModes", "appDrawerSectionViewModes", "launcherSectionSettings", "niriOverviewOverlayEnabled", "niriOverviewLauncherStyle", "umbrielOverviewOverlayEnabled", "umbrielOverviewLauncherStyle", "dankLauncherV2Size", "dankLauncherV2ShowSourceBadges", "dankLauncherV2ShowAppIcons", "dankLauncherV2ShowAppDescriptions", "dankLauncherV2ShowFooter", "dankLauncherV2UnloadOnClose", "dankLauncherV2IncludeFilesInAll", "dankLauncherV2IncludeFoldersInAll", "launcherUseOverlayLayer", "launcherStyle", "spotlightBarShowModeChips", "launcherPluginVisibility", "launcherPluginOrder", "launcherKeybinds", "launcherEnterAction"],
++    launcher: ["browserPickerViewMode", "appPickerViewMode", "sortAppsAlphabetically", "appLauncherGridColumns", "appLauncherIconColumns", "rememberLastQuery", "rememberLastMode", "spotlightSectionViewModes", "appDrawerSectionViewModes", "launcherSectionSettings", "niriOverviewOverlayEnabled", "niriOverviewLauncherStyle", "umbrielOverviewOverlayEnabled", "umbrielOverviewLauncherStyle", "dankLauncherV2Size", "dankLauncherV2Fullscreen", "dankLauncherV2ShowSourceBadges", "dankLauncherV2ShowAppIcons", "dankLauncherV2ShowAppDescriptions", "dankLauncherV2ShowFooter", "dankLauncherV2UnloadOnClose", "dankLauncherV2IncludeFilesInAll", "dankLauncherV2IncludeFoldersInAll", "launcherUseOverlayLayer", "launcherStyle", "spotlightBarShowModeChips", "launcherPluginVisibility", "launcherPluginOrder", "launcherKeybinds", "launcherEnterAction"],
+     notifications: ["notificationSummaryFontSize", "notificationBodyFontSize", "notificationOverlayEnabled", "notificationPopupPrivacyMode", "notificationPopupBodyInvokesAction", "notificationTimeoutLow", "notificationTimeoutNormal", "notificationTimeoutCritical", "notificationIgnoreAppTimeout", "notificationCompactMode", "notificationShowTimeoutBar", "notificationDedupeEnabled", "notificationPopupPosition", "notificationHistorySaveLow", "notificationHistorySaveNormal", "notificationHistorySaveCritical", "notificationRules", "notificationDndAllowCritical", "notificationDndWhileScreenSharing", "notificationHideFromScreenShare", "notificationFocusedMonitor", "notificationLeadingShortcut", "notificationTrailingShortcut", "notificationPopupAvoidPopouts"],
+     osd: ["osdAlwaysShowValue", "osdPosition", "osdVolumeEnabled", "osdMediaVolumeEnabled", "osdMediaPlaybackEnabled", "osdBreakReminderEnabled", "osdBrightnessEnabled", "osdIdleInhibitorEnabled", "osdMicMuteEnabled", "osdMicVolumeEnabled", "osdCapsLockEnabled", "osdTouchpadEnabled", "osdAirplaneModeEnabled", "osdPowerProfileEnabled", "osdAudioOutputEnabled", "osdWorkspaceEnabled", "osdNumLockEnabled", "osdKeyboardLayoutEnabled", "osdInputMethodEnabled", "osdDoNotDisturbEnabled"],
+     sound_media: ["audioShowStreamDevices", "audioMono", "scrollTitleEnabled", "audioVisualizerEnabled", "audioWheelScrollAmount", "bluetoothMprisEnabled", "mediaLyricsProviders", "soundsEnabled", "useSystemSoundTheme", "soundLogin", "soundNewNotification", "soundVolumeChanged", "soundPluggedIn", "muteSoundsWhenMediaPlaying"],
+diff --git a/quickshell/Common/settings/SettingsSpec.js b/quickshell/Common/settings/SettingsSpec.js
+index a7ee2b9a1..7eb8b0529 100644
+--- a/quickshell/Common/settings/SettingsSpec.js
++++ b/quickshell/Common/settings/SettingsSpec.js
+@@ -1006,6 +1006,9 @@ var LOCAL_SPEC = {
+     dankLauncherV2Size: {
+         def: "compact"
+     },
++    dankLauncherV2Fullscreen: {
++        def: false
++    },
+     dankLauncherV2ShowSourceBadges: {
+         def: true
+     },
+diff --git a/quickshell/Modals/DLauncherV2/Controller.qml b/quickshell/Modals/DLauncherV2/Controller.qml
+index e4c14a08e..b61cf4c78 100644
+--- a/quickshell/Modals/DLauncherV2/Controller.qml
++++ b/quickshell/Modals/DLauncherV2/Controller.qml
+@@ -41,6 +41,8 @@ Item {
+     property var pluginViewPreferences: ({})
+     property int gridColumns: SettingsData.appLauncherGridColumns
+     property int iconColumns: SettingsData.appLauncherIconColumns
++    // Above 1 the launcher is wider than its chosen size (fullscreen) and grids gain columns.
++    property real columnScale: 1
+     property int viewModeVersion: 0
+     property string viewModeContext: "spotlight"
+     property bool forceLinearNavigation: false
+@@ -2955,7 +2957,7 @@ Item {
+     }
+ 
+     function getGridColumns(sectionId) {
+-        return Nav.getGridColumns(getSectionViewMode(sectionId), gridColumns, iconColumns);
++        return Nav.getGridColumns(getSectionViewMode(sectionId), gridColumns, iconColumns, columnScale);
+     }
+ 
+     function _cancelPendingSelectionReset() {
+@@ -2975,12 +2977,12 @@ Item {
+     // A row is crossed with Left/Right; Up/Down always leave it, even in linear navigation
+     function selectNext() {
+         var linear = forceLinearNavigation && getCurrentSectionViewMode() !== "row";
+-        _moveSelection(linear ? Nav.findNextNonHeaderIndex(flatModel, selectedFlatIndex + 1) : Nav.calculateNextIndex(flatModel, selectedFlatIndex, null, null, gridColumns, getSectionViewMode, iconColumns));
++        _moveSelection(linear ? Nav.findNextNonHeaderIndex(flatModel, selectedFlatIndex + 1) : Nav.calculateNextIndex(flatModel, selectedFlatIndex, null, null, gridColumns, getSectionViewMode, iconColumns, columnScale));
+     }
+ 
+     function selectPrevious() {
+         var linear = forceLinearNavigation && getCurrentSectionViewMode() !== "row";
+-        _moveSelection(linear ? Nav.findPrevNonHeaderIndex(flatModel, selectedFlatIndex - 1) : Nav.calculatePrevIndex(flatModel, selectedFlatIndex, null, null, gridColumns, getSectionViewMode, iconColumns));
++        _moveSelection(linear ? Nav.findPrevNonHeaderIndex(flatModel, selectedFlatIndex - 1) : Nav.calculatePrevIndex(flatModel, selectedFlatIndex, null, null, gridColumns, getSectionViewMode, iconColumns, columnScale));
+     }
+ 
+     function selectRight() {
+diff --git a/quickshell/Modals/DLauncherV2/DLauncherV2ModalHost.qml b/quickshell/Modals/DLauncherV2/DLauncherV2ModalHost.qml
+index 283a57cac..e10baa7ef 100644
+--- a/quickshell/Modals/DLauncherV2/DLauncherV2ModalHost.qml
++++ b/quickshell/Modals/DLauncherV2/DLauncherV2ModalHost.qml
+@@ -106,8 +106,32 @@ Item {
+     readonly property int baseWidth: LauncherMetrics.sizeWidth(_dmenuSizeOverride || SettingsData.dankLauncherV2Size)
+     readonly property int baseHeight: LauncherMetrics.sizeHeight(_dmenuSizeOverride || SettingsData.dankLauncherV2Size, paintedBorderWidth, !_dmenuActive && LauncherMetrics.footerShown(SettingsData.dankLauncherV2Size))
+     readonly property real _contentImplicitH: launcherContentLoader.item?.implicitHeight ?? LauncherMetrics.pillHeight
+-    readonly property int modalWidth: Math.min(spotlight ? (_dmenuSizeOverride ? LauncherMetrics.sizeWidth(_dmenuSizeOverride) : LauncherMetrics.spotlightWidth) : baseWidth, screenWidth - LauncherMetrics.screenMargin)
+-    readonly property int modalHeight: spotlight ? _contentImplicitH : Math.min(baseHeight, screenHeight - LauncherMetrics.screenMargin)
++    readonly property int modalWidth: fullscreenLauncher ? _fullscreenRect.width : Math.min(spotlight ? (_dmenuSizeOverride ? LauncherMetrics.sizeWidth(_dmenuSizeOverride) : LauncherMetrics.spotlightWidth) : baseWidth, screenWidth - LauncherMetrics.screenMargin)
++    readonly property int modalHeight: fullscreenLauncher ? _fullscreenRect.height : (spotlight ? _contentImplicitH : Math.min(baseHeight, screenHeight - LauncherMetrics.screenMargin))
++
++    // Fullscreen fills what the bars, the frame and the docks leave free; the
++    // spotlight bar and dmenu mode keep their own size.
++    readonly property bool fullscreenLauncher: SettingsData.dankLauncherV2Fullscreen && !spotlight && !_dmenuActive
++    // Keeps the tile size of the chosen launcher size by adding grid columns.
++    readonly property real launcherColumnScale: fullscreenLauncher ? Math.max(1, modalWidth / Math.max(1, baseWidth)) : 1
++
++    function _fullscreenInset(side) {
++        if (!effectiveScreen)
++            return 0;
++        const band = Math.max(SettingsData.frameEdgeInsetForSide(effectiveScreen, side), ShellLayout.edge(effectiveScreen, side)?.reservation ?? 0);
++        // A connected launcher retracts the dock on its own edge and covers that space too.
++        const dockRetracts = frameOwnsConnectedChrome && resolvedConnectedBarSide === side;
++        const dock = SettingsData.dockOccupiesSide(effectiveScreen, side) && !dockRetracts ? SettingsData.dockReservationForEdge(effectiveScreen, side) : 0;
++        return band + dock;
++    }
++
++    readonly property rect _fullscreenRect: {
++        const left = _fullscreenInset("left");
++        const right = _fullscreenInset("right");
++        const top = _fullscreenInset("top");
++        const bottom = _fullscreenInset("bottom");
++        return Qt.rect(left, top, Math.max(0, screenWidth - left - right), Math.max(0, screenHeight - top - bottom));
++    }
+ 
+     readonly property string preferredConnectedBarSide: SettingsData.frameLauncherEmergeSide
+ 
+@@ -118,7 +142,7 @@ Item {
+ 
+     property bool _overStackedModal: false
+     readonly property bool frameOwnsConnectedChrome: frameConnectedMode && resolvedConnectedBarSide !== "" && !_overStackedModal && effectiveLauncherLayer === WlrLayer.Top && CompositorService.canShareConnectedFrameChromeForScreen(effectiveScreen)
+-    readonly property bool launcherArcExtenderActive: frameOwnsConnectedChrome && SettingsData.frameLauncherArcExtender && (resolvedConnectedBarSide === "top" || resolvedConnectedBarSide === "bottom")
++    readonly property bool launcherArcExtenderActive: frameOwnsConnectedChrome && !fullscreenLauncher && SettingsData.frameLauncherArcExtender && (resolvedConnectedBarSide === "top" || resolvedConnectedBarSide === "bottom")
+ 
+     function _dockOccupiesSide(side) {
+         return SettingsData.dockOccupiesSide(root.effectiveScreen, side);
+@@ -168,6 +192,8 @@ Item {
+     }
+ 
+     readonly property real modalX: {
++        if (fullscreenLauncher)
++            return _fullscreenRect.x;
+         if (frameOwnsConnectedChrome)
+             return _connectedModalPos.x;
+         if (!spotlight)
+@@ -178,6 +204,8 @@ Item {
+         return insetL + Math.max(0, (usable - modalWidth) / 2);
+     }
+     readonly property real modalY: {
++        if (fullscreenLauncher)
++            return _fullscreenRect.y;
+         if (frameOwnsConnectedChrome)
+             return _connectedModalPos.y;
+         if (!spotlight)
+diff --git a/quickshell/Modals/DLauncherV2/LauncherContent.qml b/quickshell/Modals/DLauncherV2/LauncherContent.qml
+index e6d91d2fc..a3a7da228 100644
+--- a/quickshell/Modals/DLauncherV2/LauncherContent.qml
++++ b/quickshell/Modals/DLauncherV2/LauncherContent.qml
+@@ -72,6 +72,7 @@ FocusScope {
+         id: controller
+         active: root.parentModal ? (root.parentModal.spotlightOpen || root.parentModal.isClosing) : true
+         retainResultsOnClose: !SettingsData.dankLauncherV2UnloadOnClose
++        columnScale: root.parentModal?.launcherColumnScale ?? 1
+         viewModeContext: root.viewModeContext
+ 
+         onItemExecuted: {
+diff --git a/quickshell/Modals/DLauncherV2/NavigationHelpers.js b/quickshell/Modals/DLauncherV2/NavigationHelpers.js
+index ba06836e3..272d6ec34 100644
+--- a/quickshell/Modals/DLauncherV2/NavigationHelpers.js
++++ b/quickshell/Modals/DLauncherV2/NavigationHelpers.js
+@@ -45,21 +45,27 @@ function getSectionBounds(flatModel, sectionId) {
+     };
+ }
+ 
+-function getGridColumns(viewMode, gridColumns, iconColumns) {
++// columnScale > 1 (a fullscreen launcher) keeps the cell size and adds columns.
++function getGridColumns(viewMode, gridColumns, iconColumns, columnScale) {
++    var columns;
+     switch (viewMode) {
+     case "tile":
+-        return 3;
++        columns = 3;
++        break;
+     case "grid":
+-        return gridColumns;
++        columns = gridColumns;
++        break;
+     case "icons":
+-        return iconColumns;
++        columns = iconColumns;
++        break;
+     default:
+         // A row is one line of any length, so Up/Down always leave it
+         return viewMode === "row" ? 1e9 : 1;
+     }
++    return columnScale > 1 ? Math.max(columns, Math.floor(columns * columnScale)) : columns;
+ }
+ 
+-function calculateNextIndex(flatModel, selectedFlatIndex, sectionId, viewMode, gridColumns, getSectionViewModeFn, iconColumns) {
++function calculateNextIndex(flatModel, selectedFlatIndex, sectionId, viewMode, gridColumns, getSectionViewModeFn, iconColumns, columnScale) {
+     if (flatModel.length === 0)
+         return selectedFlatIndex;
+ 
+@@ -76,7 +82,7 @@ function calculateNextIndex(flatModel, selectedFlatIndex, sectionId, viewMode, g
+     }
+ 
+     var bounds = getSectionBounds(flatModel, entry.sectionId);
+-    var cols = getGridColumns(actualViewMode, gridColumns, iconColumns);
++    var cols = getGridColumns(actualViewMode, gridColumns, iconColumns, columnScale);
+     var posInSection = selectedFlatIndex - bounds.start;
+     var newPosInSection = posInSection + cols;
+ 
+@@ -94,7 +100,7 @@ function calculateNextIndex(flatModel, selectedFlatIndex, sectionId, viewMode, g
+     return nextSection !== -1 ? nextSection : selectedFlatIndex;
+ }
+ 
+-function calculatePrevIndex(flatModel, selectedFlatIndex, sectionId, viewMode, gridColumns, getSectionViewModeFn, iconColumns) {
++function calculatePrevIndex(flatModel, selectedFlatIndex, sectionId, viewMode, gridColumns, getSectionViewModeFn, iconColumns, columnScale) {
+     if (flatModel.length === 0)
+         return selectedFlatIndex;
+ 
+@@ -111,7 +117,7 @@ function calculatePrevIndex(flatModel, selectedFlatIndex, sectionId, viewMode, g
+     }
+ 
+     var bounds = getSectionBounds(flatModel, entry.sectionId);
+-    var cols = getGridColumns(actualViewMode, gridColumns, iconColumns);
++    var cols = getGridColumns(actualViewMode, gridColumns, iconColumns, columnScale);
+     var posInSection = selectedFlatIndex - bounds.start;
+     var newPosInSection = posInSection - cols;
+ 
+diff --git a/quickshell/Modules/Frame/FrameLauncherHoverZone.qml b/quickshell/Modules/Frame/FrameLauncherHoverZone.qml
+index fd089a3fe..16f5eaeb2 100644
+--- a/quickshell/Modules/Frame/FrameLauncherHoverZone.qml
++++ b/quickshell/Modules/Frame/FrameLauncherHoverZone.qml
+@@ -36,8 +36,8 @@ Variants {
+             readonly property real _launcherBaseH: SettingsData.dankLauncherV2Size === "micro" ? 480 : (SettingsData.dankLauncherV2Size === "medium" ? 720 : (SettingsData.dankLauncherV2Size === "large" ? 860 : 600))
+             readonly property real screenW: zoneLoader.modelData?.width ?? 0
+             readonly property real screenH: zoneLoader.modelData?.height ?? 0
+-            readonly property real spanW: Math.round(Math.min(_launcherBaseW, screenW - 100) * 1.1)
+-            readonly property real spanH: Math.round(Math.min(_launcherBaseH, screenH - 100) * 1.1)
++            readonly property real spanW: SettingsData.dankLauncherV2Fullscreen ? screenW : Math.round(Math.min(_launcherBaseW, screenW - 100) * 1.1)
++            readonly property real spanH: SettingsData.dankLauncherV2Fullscreen ? screenH : Math.round(Math.min(_launcherBaseH, screenH - 100) * 1.1)
+ 
+             function requestLauncherOpen() {
+                 if (launcherOpen || _openedForCurrentHover)
+diff --git a/quickshell/Modules/Settings/LauncherTab.qml b/quickshell/Modules/Settings/LauncherTab.qml
+index 9d8a55e60..1bb0b7449 100644
+--- a/quickshell/Modules/Settings/LauncherTab.qml
++++ b/quickshell/Modules/Settings/LauncherTab.qml
+@@ -197,6 +197,16 @@ Item {
+                     }
+                 }
+ 
++                SettingsToggleRow {
++                    settingKey: "dankLauncherV2Fullscreen"
++                    tags: ["launcher", "size", "fullscreen", "full", "screen", "grid"]
++                    enabled: !root.spotlightIgnoresSize
++                    text: I18n.tr("Fullscreen")
++                    description: I18n.tr("Fill the space left by the bars, the frame and the dock; tiles keep the chosen size", "launcher fullscreen toggle description")
++                    checked: SettingsData.dankLauncherV2Fullscreen
++                    onToggled: checked => SettingsData.set("dankLauncherV2Fullscreen", checked)
++                }
++
+                 SettingsSliderRow {
+                     settingKey: "appLauncherGridColumns"
+                     tags: ["launcher", "grid", "columns", "layout"]

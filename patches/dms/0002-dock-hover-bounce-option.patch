@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JOCKER3201 <58137709+JOCKER3201@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:39:38 +0100
+Subject: [PATCH] Add a dock option to turn off the icon bounce on hover
+
+Upstream every dock icon (apps, launcher, trash) always slides a fifth of
+its size away from the screen edge while the pointer is over it. The new
+hoverBounce dock option (default true, so behaviour is unchanged unless it
+is switched off) controls that; it is exposed as "Bounce on hover" under
+Dock > Visual effects in the settings.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ quickshell/Common/settings/DockConfig.js          |  1 +
+ quickshell/Modules/Dock/DockAppButton.qml         |  1 +
+ quickshell/Modules/Dock/DockHoverBounce.qml       | 13 ++++++++++++-
+ quickshell/Modules/Dock/DockLauncherButton.qml    |  1 +
+ quickshell/Modules/Dock/DockTrashButton.qml       |  1 +
+ quickshell/Modules/Settings/DockAppearanceTab.qml |  8 +++++++-
+ 6 files changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/quickshell/Common/settings/DockConfig.js b/quickshell/Common/settings/DockConfig.js
+index cec16912f..b4b130117 100644
+--- a/quickshell/Common/settings/DockConfig.js
++++ b/quickshell/Common/settings/DockConfig.js
+@@ -62,6 +62,7 @@ function create(id, name) {
+         magnificationScale: 130,
+         magnificationProfile: DEFAULT_MAGNIFICATION_PROFILE,
+         magnificationExpand: false,
++        hoverBounce: true,
+         order: [],
+         widgets: [
+             {
+diff --git a/quickshell/Modules/Dock/DockAppButton.qml b/quickshell/Modules/Dock/DockAppButton.qml
+index 00a18debd..0d3410f53 100644
+--- a/quickshell/Modules/Dock/DockAppButton.qml
++++ b/quickshell/Modules/Dock/DockAppButton.qml
+@@ -444,6 +444,7 @@ Item {
+         hovered: root.isHovered
+         suppressed: mouseArea.pressed || root.dragging
+         barHosted: root.dockApps?.barHosted ?? false
++        allowed: root.options?.hoverBounce ?? true
+         position: root.options.position
+         distance: root.actualIconSize
+     }
+diff --git a/quickshell/Modules/Dock/DockHoverBounce.qml b/quickshell/Modules/Dock/DockHoverBounce.qml
+index 425456a9e..3bdfe3310 100644
+--- a/quickshell/Modules/Dock/DockHoverBounce.qml
++++ b/quickshell/Modules/Dock/DockHoverBounce.qml
+@@ -7,12 +7,23 @@ QtObject {
+     property bool hovered: false
+     property bool suppressed: false
+     property bool barHosted: false
++    // The dock's hoverBounce option; when off, icons stay put under the pointer.
++    property bool allowed: true
+     property int position: SettingsData.Position.Bottom
+     property real distance: 40
+     property real offset: 0
+-    readonly property bool enabled: !barHosted
++    readonly property bool enabled: allowed && !barHosted
+     readonly property real direction: position === SettingsData.Position.Top || position === SettingsData.Position.Left ? 1 : -1
+ 
++    // Switching the bounce off while an icon is raised puts it straight back.
++    onEnabledChanged: {
++        if (enabled)
++            return;
++        bounce.stop();
++        exit.stop();
++        offset = 0;
++    }
++
+     onHoveredChanged: {
+         if (!enabled || suppressed)
+             return;
+diff --git a/quickshell/Modules/Dock/DockLauncherButton.qml b/quickshell/Modules/Dock/DockLauncherButton.qml
+index 92f3cd54c..4e59e32cf 100644
+--- a/quickshell/Modules/Dock/DockLauncherButton.qml
++++ b/quickshell/Modules/Dock/DockLauncherButton.qml
+@@ -49,6 +49,7 @@ Item {
+         hovered: root.isHovered
+         suppressed: mouseArea.pressed
+         barHosted: root.dockApps?.barHosted ?? false
++        allowed: root.options?.hoverBounce ?? true
+         position: root.options.position
+         distance: root.actualIconSize
+     }
+diff --git a/quickshell/Modules/Dock/DockTrashButton.qml b/quickshell/Modules/Dock/DockTrashButton.qml
+index 66bf61812..7c8f7a07c 100644
+--- a/quickshell/Modules/Dock/DockTrashButton.qml
++++ b/quickshell/Modules/Dock/DockTrashButton.qml
+@@ -24,6 +24,7 @@ Item {
+         hovered: root.isHovered
+         suppressed: mouseArea.pressed
+         barHosted: root.dockApps?.barHosted ?? false
++        allowed: root.options?.hoverBounce ?? true
+         position: root.options.position
+         distance: root.actualIconSize
+     }
+diff --git a/quickshell/Modules/Settings/DockAppearanceTab.qml b/quickshell/Modules/Settings/DockAppearanceTab.qml
+index 3769b4268..d4b116ba4 100644
+--- a/quickshell/Modules/Settings/DockAppearanceTab.qml
++++ b/quickshell/Modules/Settings/DockAppearanceTab.qml
+@@ -194,7 +194,7 @@ Item {
+                 iconName: "auto_awesome"
+                 title: I18n.tr("Visual effects")
+                 settingKey: "dockVisualEffects"
+-                tags: ["dock", "indicator", "running", "active", "colorize", "highlight"]
++                tags: ["dock", "indicator", "running", "active", "colorize", "highlight", "hover", "bounce", "animation"]
+ 
+                 SettingsToggleRow {
+                     text: I18n.tr("Indicators")
+@@ -247,6 +247,12 @@ Item {
+                     currentMode: dock.appsValue("appsDockActiveColorMode")
+                     onModeSelected: mode => dock.setAppsOption("appsDockActiveColorMode", mode)
+                 }
++
++                SettingsToggleRow {
++                    text: I18n.tr("Bounce on hover", "dock setting: nudge an icon away from the screen edge while the pointer is over it")
++                    checked: dock.config?.hoverBounce ?? true
++                    onToggled: checked => dock.setOption("hoverBounce", checked)
++                }
+             }
+         }
+ 

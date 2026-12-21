@@ -1,0 +1,530 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JOCKER3201 <58137709+JOCKER3201@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 18:43:09 +0100
+Subject: [PATCH] Add a category list beside the launcher results and an
+ apps-only mode
+
+In apps mode the launcher picked a category from a dropdown in the section
+header. With the new "Categories beside the results" launcher option (on
+by default) the categories are one full-height card of rows next to the
+results instead, which also takes the place of the apps section header:
+on the right when a connected launcher emerges from the right edge, else
+on the left. Picking one keeps typing in the search field, and grids keep
+their tile size by dropping columns for the space the card takes. The
+results sit on a matching card next to it, without a surface per tile or
+row.
+
+The new "Apps only" launcher option (on by default) keeps the launcher in
+apps mode: no file search (also not through the "/" prefix), no plugin
+triggers, no mode switching and no footer with the mode chips and key
+hints.
+
+The category list also starts with "All" whatever a translation sorts it
+under, with the rest in the locale's order. Before, the dropdown label
+showed the first category of the sorted list while all apps were listed.
+
+Category icons are found by the translated label too. The icon table used
+the English names, so in other languages only the categories spelled as
+in English had an icon and the rest showed a folder. Education and
+Science get icons of their own as well.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ quickshell/Common/SettingsData.qml            |  2 +
+ quickshell/Common/settings/ConfigProfiles.js  |  2 +-
+ quickshell/Common/settings/SettingsSpec.js    |  6 ++
+ .../Modals/DLauncherV2/CategoryRail.qml       | 57 +++++++++++++++++++
+ .../Components/LauncherMetrics.qml            |  1 +
+ quickshell/Modals/DLauncherV2/Controller.qml  | 16 ++++--
+ .../Modals/DLauncherV2/LauncherCard.qml       | 12 ++++
+ .../Modals/DLauncherV2/LauncherContent.qml    | 49 +++++++++++++++-
+ .../Modals/DLauncherV2/NavigationHelpers.js   |  5 +-
+ quickshell/Modals/DLauncherV2/ResultsList.qml | 14 +++--
+ .../Modals/DLauncherV2/SectionHeader.qml      |  2 +-
+ quickshell/Modules/Settings/LauncherTab.qml   | 22 ++++++-
+ quickshell/Services/AppSearchService.qml      | 30 +++++++---
+ 13 files changed, 193 insertions(+), 25 deletions(-)
+ create mode 100644 quickshell/Modals/DLauncherV2/CategoryRail.qml
+ create mode 100644 quickshell/Modals/DLauncherV2/LauncherCard.qml
+
+diff --git a/quickshell/Common/SettingsData.qml b/quickshell/Common/SettingsData.qml
+index ba7693f71..19e2773ba 100644
+--- a/quickshell/Common/SettingsData.qml
++++ b/quickshell/Common/SettingsData.qml
+@@ -535,6 +535,8 @@ Singleton {
+     property string umbrielOverviewLauncherStyle: Spec.SPEC.umbrielOverviewLauncherStyle.def
+     property string dankLauncherV2Size: Spec.SPEC.dankLauncherV2Size.def
+     property bool dankLauncherV2Fullscreen: Spec.SPEC.dankLauncherV2Fullscreen.def
++    property bool dankLauncherV2CategoryRail: Spec.SPEC.dankLauncherV2CategoryRail.def
++    property bool dankLauncherV2AppsOnly: Spec.SPEC.dankLauncherV2AppsOnly.def
+     property bool dankLauncherV2ShowSourceBadges: Spec.SPEC.dankLauncherV2ShowSourceBadges.def
+     property bool dankLauncherV2ShowAppIcons: Spec.SPEC.dankLauncherV2ShowAppIcons.def
+     property bool dankLauncherV2ShowAppDescriptions: Spec.SPEC.dankLauncherV2ShowAppDescriptions.def
+diff --git a/quickshell/Common/settings/ConfigProfiles.js b/quickshell/Common/settings/ConfigProfiles.js
+index ab2a4cbe8..29a8fad94 100644
+--- a/quickshell/Common/settings/ConfigProfiles.js
++++ b/quickshell/Common/settings/ConfigProfiles.js
+@@ -50,7 +50,7 @@ var SETTINGS_MAP = {
+     date_time: ["clockFormat", "showSeconds", "padHours12Hour", "lockDateFormat", "firstDayOfWeek", "showWeekNumber", "clockDateFormat", "showAmPm"],
+     weather: ["weatherProviders", "weatherEnabled", "useFahrenheit", "windSpeedUnit", "useAutoLocation"],
+     lock_screen: ["lockScreenBlurInactiveBackground", "lockScreenBlurStrength", "lockScreenScrimOpacity", "lockScreenAnimations", "lockScreenWidgetInstances", "lockScreenShowPowerActions", "lockScreenShowProfileImage", "lockScreenShowWeather", "lockScreenFontFamily", "lockScreenVideoEnabled", "lockScreenVideoCycling"],
+-    launcher: ["browserPickerViewMode", "appPickerViewMode", "sortAppsAlphabetically", "appLauncherGridColumns", "appLauncherIconColumns", "rememberLastQuery", "rememberLastMode", "spotlightSectionViewModes", "appDrawerSectionViewModes", "launcherSectionSettings", "niriOverviewOverlayEnabled", "niriOverviewLauncherStyle", "umbrielOverviewOverlayEnabled", "umbrielOverviewLauncherStyle", "dankLauncherV2Size", "dankLauncherV2Fullscreen", "dankLauncherV2ShowSourceBadges", "dankLauncherV2ShowAppIcons", "dankLauncherV2ShowAppDescriptions", "dankLauncherV2ShowFooter", "dankLauncherV2UnloadOnClose", "dankLauncherV2IncludeFilesInAll", "dankLauncherV2IncludeFoldersInAll", "launcherUseOverlayLayer", "launcherStyle", "spotlightBarShowModeChips", "launcherPluginVisibility", "launcherPluginOrder", "launcherKeybinds", "launcherEnterAction"],
++    launcher: ["browserPickerViewMode", "appPickerViewMode", "sortAppsAlphabetically", "appLauncherGridColumns", "appLauncherIconColumns", "rememberLastQuery", "rememberLastMode", "spotlightSectionViewModes", "appDrawerSectionViewModes", "launcherSectionSettings", "niriOverviewOverlayEnabled", "niriOverviewLauncherStyle", "umbrielOverviewOverlayEnabled", "umbrielOverviewLauncherStyle", "dankLauncherV2Size", "dankLauncherV2Fullscreen", "dankLauncherV2CategoryRail", "dankLauncherV2AppsOnly", "dankLauncherV2ShowSourceBadges", "dankLauncherV2ShowAppIcons", "dankLauncherV2ShowAppDescriptions", "dankLauncherV2ShowFooter", "dankLauncherV2UnloadOnClose", "dankLauncherV2IncludeFilesInAll", "dankLauncherV2IncludeFoldersInAll", "launcherUseOverlayLayer", "launcherStyle", "spotlightBarShowModeChips", "launcherPluginVisibility", "launcherPluginOrder", "launcherKeybinds", "launcherEnterAction"],
+     notifications: ["notificationSummaryFontSize", "notificationBodyFontSize", "notificationOverlayEnabled", "notificationPopupPrivacyMode", "notificationPopupBodyInvokesAction", "notificationTimeoutLow", "notificationTimeoutNormal", "notificationTimeoutCritical", "notificationIgnoreAppTimeout", "notificationCompactMode", "notificationShowTimeoutBar", "notificationDedupeEnabled", "notificationPopupPosition", "notificationHistorySaveLow", "notificationHistorySaveNormal", "notificationHistorySaveCritical", "notificationRules", "notificationDndAllowCritical", "notificationDndWhileScreenSharing", "notificationHideFromScreenShare", "notificationFocusedMonitor", "notificationLeadingShortcut", "notificationTrailingShortcut", "notificationPopupAvoidPopouts"],
+     osd: ["osdAlwaysShowValue", "osdPosition", "osdVolumeEnabled", "osdMediaVolumeEnabled", "osdMediaPlaybackEnabled", "osdBreakReminderEnabled", "osdBrightnessEnabled", "osdIdleInhibitorEnabled", "osdMicMuteEnabled", "osdMicVolumeEnabled", "osdCapsLockEnabled", "osdTouchpadEnabled", "osdAirplaneModeEnabled", "osdPowerProfileEnabled", "osdAudioOutputEnabled", "osdWorkspaceEnabled", "osdNumLockEnabled", "osdKeyboardLayoutEnabled", "osdInputMethodEnabled", "osdDoNotDisturbEnabled"],
+     sound_media: ["audioShowStreamDevices", "audioMono", "scrollTitleEnabled", "audioVisualizerEnabled", "audioWheelScrollAmount", "bluetoothMprisEnabled", "mediaLyricsProviders", "soundsEnabled", "useSystemSoundTheme", "soundLogin", "soundNewNotification", "soundVolumeChanged", "soundPluggedIn", "muteSoundsWhenMediaPlaying"],
+diff --git a/quickshell/Common/settings/SettingsSpec.js b/quickshell/Common/settings/SettingsSpec.js
+index 58a700725..b2ef5a41d 100644
+--- a/quickshell/Common/settings/SettingsSpec.js
++++ b/quickshell/Common/settings/SettingsSpec.js
+@@ -1009,6 +1009,12 @@ var LOCAL_SPEC = {
+     dankLauncherV2Fullscreen: {
+         def: false
+     },
++    dankLauncherV2CategoryRail: {
++        def: true
++    },
++    dankLauncherV2AppsOnly: {
++        def: true
++    },
+     dankLauncherV2ShowSourceBadges: {
+         def: true
+     },
+diff --git a/quickshell/Modals/DLauncherV2/CategoryRail.qml b/quickshell/Modals/DLauncherV2/CategoryRail.qml
+new file mode 100644
+index 000000000..12270fc88
+--- /dev/null
++++ b/quickshell/Modals/DLauncherV2/CategoryRail.qml
+@@ -0,0 +1,57 @@
++pragma ComponentBehavior: Bound
++
++import QtQuick
++import qs.Common
++import qs.Services
++import qs.DCommon.Widgets
++
++// App categories as one card of rows beside the results, in place of the section header dropdown.
++Item {
++    id: root
++
++    property var controller: null
++    // Clicking a category keeps typing in the search field.
++    property Item focusReturnTarget: null
++
++    readonly property var categories: controller?.appCategories ?? []
++    // No category picked means all apps.
++    readonly property string current: controller?.appCategory || I18n.tr("All")
++    readonly property real padding: Theme.spacingXS
++
++    LauncherCard {
++        id: card
++
++        // The card runs the full height of the results area; its rows scroll inside it.
++        anchors.fill: parent
++
++        ListView {
++            id: list
++
++            anchors.fill: parent
++            anchors.margins: root.padding
++            clip: true
++            model: root.categories
++            boundsBehavior: Flickable.StopAtBounds
++
++            delegate: DNavListItem {
++                required property string modelData
++                required property int index
++
++                width: list.width
++                focusPolicy: Qt.NoFocus
++                // Rows share the card's surface; only the picked category gets its own.
++                surfaceColor: "transparent"
++                border.width: 0
++                iconName: AppSearchService.getCategoryIcon(modelData)
++                title: modelData
++                isSelected: modelData === root.current
++                firstInGroup: index === 0
++                lastInGroup: index === root.categories.length - 1
++                onClicked: {
++                    root.controller?.setAppCategory(modelData);
++                    root.focusReturnTarget?.forceActiveFocus();
++                }
++            }
++        }
++    }
++}
+diff --git a/quickshell/Modals/DLauncherV2/Components/LauncherMetrics.qml b/quickshell/Modals/DLauncherV2/Components/LauncherMetrics.qml
+index 712b015b3..e4e4187a7 100644
+--- a/quickshell/Modals/DLauncherV2/Components/LauncherMetrics.qml
++++ b/quickshell/Modals/DLauncherV2/Components/LauncherMetrics.qml
+@@ -18,6 +18,7 @@ Singleton {
+     readonly property real tileContentPad: tileLabelBlockHeight - tileLabelBaseline + Theme.spacingXS
+     readonly property real tileImageRatio: Theme.launcherImageRatio
+     readonly property real rowCardMinWidth: tileSize * 1.5
++    readonly property real categoryRailWidth: tileSize * 2.625
+     readonly property real rowCardGap: Theme.spacingS
+     readonly property real rowCardExpandedSpan: 2.5
+     // A free-spinning or high-resolution wheel keeps sending notches; one burst moves one card
+diff --git a/quickshell/Modals/DLauncherV2/Controller.qml b/quickshell/Modals/DLauncherV2/Controller.qml
+index b61cf4c78..46c61cf69 100644
+--- a/quickshell/Modals/DLauncherV2/Controller.qml
++++ b/quickshell/Modals/DLauncherV2/Controller.qml
+@@ -43,6 +43,10 @@ Item {
+     property int iconColumns: SettingsData.appLauncherIconColumns
+     // Above 1 the launcher is wider than its chosen size (fullscreen) and grids gain columns.
+     property real columnScale: 1
++    // The launcher lists the app categories beside the results; section headers drop their dropdown.
++    property bool appCategoriesInRail: false
++    // Apps only: the session stays in apps mode, without files, plugin triggers or mode changes.
++    property bool appsOnly: false
+     property int viewModeVersion: 0
+     property string viewModeContext: "spotlight"
+     property bool forceLinearNavigation: false
+@@ -725,7 +729,7 @@ Item {
+             return;
+         }
+ 
+-        if (query.startsWith("/")) {
++        if (query.startsWith("/") && !appsOnly) {
+             var prefix = Utils.parseFileSearchPrefix(query);
+             var explicitType = prefix && prefix.type !== null ? prefix.type : null;
+             var targetType = explicitType !== null ? explicitType : (SessionData.launcherLastFileSearchType || "all");
+@@ -740,7 +744,7 @@ Item {
+         }
+ 
+         var filesInAll = searchMode === "all" && (SettingsData.dankLauncherV2IncludeFilesInAll || SettingsData.dankLauncherV2IncludeFoldersInAll);
+-        if (searchMode !== "plugins" && (searchMode === "files" || query.startsWith("/") || filesInAll) && query.length > 0) {
++        if (!appsOnly && searchMode !== "plugins" && (searchMode === "files" || query.startsWith("/") || filesInAll) && query.length > 0) {
+             fileSearchDebounce.restart();
+         }
+     }
+@@ -749,6 +753,8 @@ Item {
+         if (searchMode === "dmenu") {
+             return;
+         }
++        if (appsOnly && mode !== "apps")
++            return;
+         if (searchMode === mode) {
+             if (mode === "files" && fileTypeOverride !== undefined && fileSearchType !== fileTypeOverride) {
+                 fileSearchType = fileTypeOverride;
+@@ -788,7 +794,7 @@ Item {
+     }
+ 
+     function cycleMode(reverse = false) {
+-        if (searchMode === "dmenu")
++        if (searchMode === "dmenu" || appsOnly)
+             return;
+         var modes = ["all", "apps", "files", "plugins"];
+         var currentIndex = modes.indexOf(searchMode);
+@@ -867,7 +873,7 @@ Item {
+         selectedFlatIndex = 0;
+         selectedItem = null;
+         _queryDrivenSearch = false;
+-        searchMode = mode;
++        searchMode = appsOnly ? "apps" : mode;
+         if (query) {
+             setSearchQuery(query);
+             return;
+@@ -2287,7 +2293,7 @@ Item {
+     }
+ 
+     function detectTrigger(query) {
+-        if (!query || query.length === 0)
++        if (!query || query.length === 0 || appsOnly)
+             return {
+                 pluginId: null,
+                 query: query
+diff --git a/quickshell/Modals/DLauncherV2/LauncherCard.qml b/quickshell/Modals/DLauncherV2/LauncherCard.qml
+new file mode 100644
+index 000000000..efbc0e875
+--- /dev/null
++++ b/quickshell/Modals/DLauncherV2/LauncherCard.qml
+@@ -0,0 +1,12 @@
++import QtQuick
++import qs.Common
++
++// The surface the launcher lays its category rows and its results on, styled like a grouped list.
++Rectangle {
++    id: card
++
++    color: Theme.foregroundColor(Theme.cardSurface, Theme.isFloatingWindow(card))
++    border.width: Theme.layerOutlineWidth
++    border.color: Theme.outlineMedium
++    radius: Theme.groupedListOuterRadius
++}
+diff --git a/quickshell/Modals/DLauncherV2/LauncherContent.qml b/quickshell/Modals/DLauncherV2/LauncherContent.qml
+index a3a7da228..b5e83d660 100644
+--- a/quickshell/Modals/DLauncherV2/LauncherContent.qml
++++ b/quickshell/Modals/DLauncherV2/LauncherContent.qml
+@@ -19,6 +19,19 @@ FocusScope {
+     property string viewModeContext: "spotlight"
+     property alias searchField: searchField
+     property alias controller: controller
++    // App categories sit in a list beside the results instead of a dropdown, on the
++    // right when a connected launcher emerges from the right edge, else on the left.
++    readonly property bool categoryRailShown: SettingsData.dankLauncherV2CategoryRail && controller.searchMode !== "dmenu" && controller.appCategories.length > 0
++    // The results get a matching card next to the category card.
++    readonly property bool tilesOnCard: categoryRailShown
++    // Grid tiles sit half a tile gap inside their cells; the card pads by that much less,
++    // so tiles start as far in as the category rows.
++    readonly property real resultsCardPadding: {
++        void (controller.viewModeVersion);
++        return controller.getSectionViewMode("apps") === "list" ? Theme.spacingXS : Theme.spacingXS - LauncherMetrics.tileGap / 2;
++    }
++    readonly property bool categoryRailOnRight: (root.parentModal?.frameOwnsConnectedChrome ?? false) && root.parentModal?.resolvedConnectedBarSide === "right"
++    readonly property real resultsWidthShare: categoryRailShown && resultsSlot.width > 0 ? Math.max(0.2, resultsList.width / resultsSlot.width) : 1
+     property alias resultsList: resultsList
+     property alias actionPanel: actionPanel
+     readonly property alias activeContextMenu: contextMenu
+@@ -72,7 +85,9 @@ FocusScope {
+         id: controller
+         active: root.parentModal ? (root.parentModal.spotlightOpen || root.parentModal.isClosing) : true
+         retainResultsOnClose: !SettingsData.dankLauncherV2UnloadOnClose
+-        columnScale: root.parentModal?.launcherColumnScale ?? 1
++        columnScale: (root.parentModal?.launcherColumnScale ?? 1) * root.resultsWidthShare
++        appCategoriesInRail: root.categoryRailShown
++        appsOnly: SettingsData.dankLauncherV2AppsOnly
+         viewModeContext: root.viewModeContext
+ 
+         onItemExecuted: {
+@@ -308,7 +323,7 @@ FocusScope {
+             id: footerBar
+             readonly property bool _connectedBottomEmerge: (root.parentModal?.frameOwnsConnectedChrome ?? false) && (root.parentModal?.resolvedConnectedBarSide === "bottom")
+             readonly property bool _connectedArcAtFooter: _connectedBottomEmerge && !(root.parentModal?.launcherArcExtenderActive ?? false)
+-            readonly property bool showFooter: LauncherMetrics.footerShown(SettingsData.dankLauncherV2Size) && controller.searchMode !== "dmenu"
++            readonly property bool showFooter: LauncherMetrics.footerShown(SettingsData.dankLauncherV2Size) && controller.searchMode !== "dmenu" && !controller.appsOnly
+             readonly property int edgeInset: root.parentModal?.paintedBorderWidth ?? Theme.outlineWidth
+             readonly property var modes: [
+                 {
+@@ -706,11 +721,39 @@ FocusScope {
+                     return root.parentModal.isClosing ? 0 : 1;
+                 }
+ 
++                Loader {
++                    id: categoryRail
++                    active: root.categoryRailShown
++                    visible: active
++                    anchors.top: parent.top
++                    anchors.bottom: parent.bottom
++                    anchors.left: root.categoryRailOnRight ? undefined : parent.left
++                    anchors.right: root.categoryRailOnRight ? parent.right : undefined
++                    width: active ? LauncherMetrics.categoryRailWidth : 0
++                    sourceComponent: CategoryRail {
++                        controller: root.controller
++                        focusReturnTarget: searchField
++                    }
++                }
++
++                LauncherCard {
++                    id: resultsCard
++                    visible: root.tilesOnCard
++                    anchors.top: parent.top
++                    anchors.bottom: parent.bottom
++                    anchors.left: categoryRail.active && !root.categoryRailOnRight ? categoryRail.right : parent.left
++                    anchors.right: categoryRail.active && root.categoryRailOnRight ? categoryRail.left : parent.right
++                    anchors.leftMargin: categoryRail.active && !root.categoryRailOnRight ? Theme.spacingM : 0
++                    anchors.rightMargin: categoryRail.active && root.categoryRailOnRight ? Theme.spacingM : 0
++                }
++
+                 ResultsList {
+                     id: resultsList
+                     focusReturnTarget: searchField
+                     keyForwardTargets: [root]
+-                    anchors.fill: parent
++                    anchors.fill: resultsCard
++                    anchors.margins: root.tilesOnCard ? root.resultsCardPadding : 0
++                    tilesOnCard: root.tilesOnCard
+                     resizing: actionPanel.animating
+                     controller: root.controller
+                     leadingSectionHeaderAtBottom: contentHolder.inverted
+diff --git a/quickshell/Modals/DLauncherV2/NavigationHelpers.js b/quickshell/Modals/DLauncherV2/NavigationHelpers.js
+index 272d6ec34..eb525d61e 100644
+--- a/quickshell/Modals/DLauncherV2/NavigationHelpers.js
++++ b/quickshell/Modals/DLauncherV2/NavigationHelpers.js
+@@ -45,7 +45,8 @@ function getSectionBounds(flatModel, sectionId) {
+     };
+ }
+ 
+-// columnScale > 1 (a fullscreen launcher) keeps the cell size and adds columns.
++// A columnScale other than 1 (a fullscreen launcher, a category list beside the results)
++// keeps the cell size and adds or drops columns.
+ function getGridColumns(viewMode, gridColumns, iconColumns, columnScale) {
+     var columns;
+     switch (viewMode) {
+@@ -62,7 +63,7 @@ function getGridColumns(viewMode, gridColumns, iconColumns, columnScale) {
+         // A row is one line of any length, so Up/Down always leave it
+         return viewMode === "row" ? 1e9 : 1;
+     }
+-    return columnScale > 1 ? Math.max(columns, Math.floor(columns * columnScale)) : columns;
++    return columnScale > 0 && columnScale !== 1 ? Math.max(1, Math.floor(columns * columnScale + 1e-6)) : columns;
+ }
+ 
+ function calculateNextIndex(flatModel, selectedFlatIndex, sectionId, viewMode, gridColumns, getSectionViewModeFn, iconColumns, columnScale) {
+diff --git a/quickshell/Modals/DLauncherV2/ResultsList.qml b/quickshell/Modals/DLauncherV2/ResultsList.qml
+index d6522084b..7467ed067 100644
+--- a/quickshell/Modals/DLauncherV2/ResultsList.qml
++++ b/quickshell/Modals/DLauncherV2/ResultsList.qml
+@@ -20,6 +20,8 @@ Item {
+     property int gridColumns: controller?.gridColumns ?? 4
+     readonly property int iconColumns: controller?.iconColumns ?? 0
+     property bool leadingSectionHeaderAtBottom: false
++    // The results sit on one card, so tiles and list rows draw no surface of their own.
++    property bool tilesOnCard: false
+     property bool showEmptyState: true
+     property var _visualModel: ({
+             rows: [],
+@@ -40,7 +42,11 @@ Item {
+     property bool _instantStrip: false
+     // A freshly opened launcher starts at the top instead of keeping the last session's rows in place
+     property bool _scrollReset: false
+-    readonly property bool _bottomSectionHeaderActive: leadingSectionHeaderAtBottom && (controller?.sections?.length ?? 0) > 0
++    // The category list beside the results heads the apps section, so it gets no header row.
++    function _sectionHeaderHidden(sectionId) {
++        return sectionId === "apps" && (controller?.appCategoriesInRail ?? false);
++    }
++    readonly property bool _bottomSectionHeaderActive: leadingSectionHeaderAtBottom && (controller?.sections?.length ?? 0) > 0 && !_sectionHeaderHidden(controller.sections[0].id)
+ 
+     readonly property real contentHeight: _visualModel.height
+     readonly property int _densityLevel: Theme.densityLevel
+@@ -395,7 +401,7 @@ Item {
+             var sectionId = section.id;
+ 
+             var isDmenuSection = sectionId === "dmenu" || sectionId.indexOf("dmenu:") === 0;
+-            var showsHeader = !isDmenuSection || (section.title && section.title.length > 0);
++            var showsHeader = (!isDmenuSection || (section.title && section.title.length > 0)) && !root._sectionHeaderHidden(sectionId);
+             if (showsHeader && (!root._bottomSectionHeaderActive || s > 0)) {
+                 if (rows.length > 0) {
+                     cumHeights.push(cumY);
+@@ -822,7 +828,7 @@ Item {
+                 }
+ 
+                 Loader {
+-                    active: delegateRoot.rowType === "list_item"
++                    active: delegateRoot.rowType === "list_item" && !root.tilesOnCard
+                     sourceComponent: Rectangle {
+                         parent: mainListView.contentItem
+                         x: delegateRoot.x
+@@ -1226,7 +1232,7 @@ Item {
+                                     width: gridCellDelegate.width - LauncherMetrics.tileGap
+                                     height: delegateRoot.height - LauncherMetrics.tileGap
+                                     z: -1
+-                                    visible: delegateRoot.visible && !gridCellDelegate.isBare
++                                    visible: delegateRoot.visible && !gridCellDelegate.isBare && !root.tilesOnCard
+                                     color: Theme.foregroundColor(Theme.cardSurface, Theme.isFloatingWindow(root))
+                                     border.width: Theme.layerOutlineWidth
+                                     border.color: Theme.outlineMedium
+diff --git a/quickshell/Modals/DLauncherV2/SectionHeader.qml b/quickshell/Modals/DLauncherV2/SectionHeader.qml
+index 228ba216b..c6e6e7d0b 100644
+--- a/quickshell/Modals/DLauncherV2/SectionHeader.qml
++++ b/quickshell/Modals/DLauncherV2/SectionHeader.qml
+@@ -22,7 +22,7 @@ Item {
+     property Item popupAboveItem: null
+     property Item focusReturnTarget: null
+     property var transientSurfaceTracker: null
+-    readonly property bool hasAppCategories: section?.id === "apps" && (controller?.appCategories?.length ?? 0) > 0
++    readonly property bool hasAppCategories: section?.id === "apps" && (controller?.appCategories?.length ?? 0) > 0 && !(controller?.appCategoriesInRail ?? false)
+     readonly property var viewModes: [
+         {
+             mode: "list",
+diff --git a/quickshell/Modules/Settings/LauncherTab.qml b/quickshell/Modules/Settings/LauncherTab.qml
+index 1bb0b7449..07e76f95b 100644
+--- a/quickshell/Modules/Settings/LauncherTab.qml
++++ b/quickshell/Modules/Settings/LauncherTab.qml
+@@ -207,6 +207,26 @@ Item {
+                     onToggled: checked => SettingsData.set("dankLauncherV2Fullscreen", checked)
+                 }
+ 
++                SettingsToggleRow {
++                    settingKey: "dankLauncherV2CategoryRail"
++                    tags: ["launcher", "categories", "category", "sidebar", "list", "dropdown", "apps"]
++                    enabled: !root.spotlightIgnoresSize
++                    text: I18n.tr("Categories beside the results")
++                    description: I18n.tr("App categories as a list next to the results instead of a dropdown; on the right when the launcher emerges from the right edge", "launcher category list toggle description")
++                    checked: SettingsData.dankLauncherV2CategoryRail
++                    onToggled: checked => SettingsData.set("dankLauncherV2CategoryRail", checked)
++                }
++
++                SettingsToggleRow {
++                    settingKey: "dankLauncherV2AppsOnly"
++                    tags: ["launcher", "apps", "only", "files", "plugins", "modes", "footer"]
++                    enabled: !root.spotlightIgnoresSize
++                    text: I18n.tr("Apps only")
++                    description: I18n.tr("Search applications only: no files, plugin triggers, mode chips or footer", "launcher apps only toggle description")
++                    checked: SettingsData.dankLauncherV2AppsOnly
++                    onToggled: checked => SettingsData.set("dankLauncherV2AppsOnly", checked)
++                }
++
+                 SettingsSliderRow {
+                     settingKey: "appLauncherGridColumns"
+                     tags: ["launcher", "grid", "columns", "layout"]
+@@ -234,7 +254,7 @@ Item {
+                     tags: ["launcher", "footer", "hints", "shortcuts", "modes", "filters"]
+                     text: I18n.tr("Show footer")
+                     checked: SettingsData.dankLauncherV2ShowFooter
+-                    enabled: SettingsData.dankLauncherV2Size !== "micro" && (!root.fullLauncherUnused || root.overviewLauncherFullStyle)
++                    enabled: SettingsData.dankLauncherV2Size !== "micro" && !SettingsData.dankLauncherV2AppsOnly && (!root.fullLauncherUnused || root.overviewLauncherFullStyle)
+                     onToggled: checked => SettingsData.set("dankLauncherV2ShowFooter", checked)
+                 }
+ 
+diff --git a/quickshell/Services/AppSearchService.qml b/quickshell/Services/AppSearchService.qml
+index f21d08dd8..ebbce1dcc 100644
+--- a/quickshell/Services/AppSearchService.qml
++++ b/quickshell/Services/AppSearchService.qml
+@@ -797,19 +797,30 @@ Singleton {
+         return Array.from(mappedCategories);
+     }
+ 
+-    property var categoryIcons: ({
+-            "All": "apps",
+-            "Media": "music_video",
++    // Category labels are translated, so icons are keyed by freedesktop category and
++    // reach their label through _categoryMap.
++    readonly property var _categoryTypeIcons: ({
++            "AudioVideo": "music_video",
+             "Development": "code",
+-            "Games": "sports_esports",
++            "Education": "school",
++            "Game": "sports_esports",
+             "Graphics": "photo_library",
+-            "Internet": "web",
++            "Network": "web",
+             "Office": "content_paste",
++            "Science": "science",
+             "Settings": "settings",
+             "System": "host",
+-            "Utilities": "build"
++            "Utility": "build"
+         })
+ 
++    readonly property var categoryIcons: {
++        const icons = {};
++        icons[I18n.tr("All")] = "apps";
++        for (const type in _categoryTypeIcons)
++            icons[_categoryMap[type]] = _categoryTypeIcons[type];
++        return icons;
++    }
++
+     function getCategoryIcon(category) {
+         // Check if it's a plugin category
+         const pluginIcon = getPluginCategoryIcon(category);
+@@ -823,7 +834,8 @@ Singleton {
+         if (_cachedCategories)
+             return _cachedCategories;
+ 
+-        const categories = new Set([I18n.tr("All")]);
++        const all = I18n.tr("All");
++        const categories = new Set();
+         for (const app of applications) {
+             const appCategories = getCategoriesForApp(app);
+             appCategories.forEach(cat => categories.add(cat));
+@@ -834,7 +846,9 @@ Singleton {
+             appCategories.forEach(cat => categories.add(cat));
+         }
+ 
+-        _cachedCategories = Array.from(categories).sort();
++        // "All" leads whatever a translation sorts it under; the rest follow the locale's order.
++        categories.delete(all);
++        _cachedCategories = [all].concat(Array.from(categories).sort((a, b) => a.localeCompare(b)));
+         return _cachedCategories;
+     }
+ 

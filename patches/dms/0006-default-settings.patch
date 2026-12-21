@@ -1,0 +1,659 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JOCKER3201 <58137709+JOCKER3201@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:51:20 +0100
+Subject: [PATCH] Use this fork's settings as the defaults
+
+Replace the defaults of the settings this fork changes, so a fresh profile
+starts with them: connected frame mode with a thinner frame and bar, a top
+bar and a left taskbar dock without hover bounce, a large fullscreen
+launcher emerging from the left beside the dock, blur with a primary
+border, the dynamic theme with the vibrant scheme, the Hyprland gap, border,
+blur and animation settings, and the bar, dock and control center layouts.
+
+The overrides are applied to the merged schema, so keys of the shared
+schema (theme, clock format, text rendering and others) change as well
+without being shadowed. The bar lists widgets of the public dankKDEConnect,
+orbitBluetooth and quickCapture plugins, and the dock has the button of the
+keyboardShortcuts plugin (a keyboard shortcuts guide) under the launcher;
+without those plugins installed DMS leaves them out. Paths into a home
+directory, device names and DMS's own bookkeeping keys are not included.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ quickshell/Common/settings/SettingsSpec.js | 623 +++++++++++++++++++++
+ 1 file changed, 623 insertions(+)
+
+diff --git a/quickshell/Common/settings/SettingsSpec.js b/quickshell/Common/settings/SettingsSpec.js
+index 96d85fca1..58a700725 100644
+--- a/quickshell/Common/settings/SettingsSpec.js
++++ b/quickshell/Common/settings/SettingsSpec.js
+@@ -2130,6 +2130,629 @@ var LOCAL_SPEC = {
+ 
+ var SPEC = Util.mergeSpec(Shared.SPEC, LOCAL_SPEC);
+ 
++// Default settings of this fork: connected frame mode with a top bar and a
++// left taskbar dock, a fullscreen launcher, blur, a dynamic theme and the
++// bar, dock and control center layouts below. They replace the defaults of
++// the merged schema, so keys of the shared schema change too without being
++// shadowed. Personal paths and device names are deliberately left out.
++var DEFAULT_OVERRIDES = {
++    appDrawerSectionViewModes: {
++        "apps": "tile"
++    },
++    appIdSubstitutions: [],
++    appLauncherGridColumns: 8,
++    barConfigs: [
++        {
++            "id": "default",
++            "name": "Main Bar",
++            "enabled": true,
++            "position": 0,
++            "screenPreferences": [
++                "all"
++            ],
++            "showOnLastDisplay": true,
++            "leftWidgets": [
++                {
++                    "id": "workspaceSwitcher",
++                    "enabled": true,
++                    "showWorkspaceIndex": true,
++                    "showWorkspaceApps": true,
++                    "maxWorkspaceIcons": 4,
++                    "workspaceFollowFocus": true,
++                    "showOccupiedWorkspacesOnly": true
++                },
++                "focusedWindow"
++            ],
++            "centerWidgets": [
++                "music",
++                "clock",
++                "weather"
++            ],
++            "rightWidgets": [
++                {
++                    "id": "systemTray",
++                    "enabled": true,
++                    "trayPopupSingleLine": true
++                },
++                {
++                    "id": "quickCapture",
++                    "enabled": true
++                },
++                "clipboard",
++                {
++                    "id": "notificationButton",
++                    "enabled": true
++                },
++                {
++                    "id": "dankKDEConnect",
++                    "enabled": true
++                },
++                {
++                    "enabled": true,
++                    "id": "sysmon",
++                    "popout": "processes",
++                    "metrics": [
++                        {
++                            "device": "cpu",
++                            "vals": [
++                                "usage"
++                            ]
++                        }
++                    ]
++                },
++                {
++                    "enabled": true,
++                    "id": "sysmon",
++                    "popout": "processes",
++                    "metrics": [
++                        {
++                            "device": "memory",
++                            "vals": [
++                                "used"
++                            ]
++                        }
++                    ]
++                },
++                {
++                    "id": "orbitBluetooth",
++                    "enabled": true
++                },
++                {
++                    "id": "controlCenterButton",
++                    "enabled": true,
++                    "showMicPercent": true
++                }
++            ],
++            "spacing": 4,
++            "innerPadding": 4,
++            "barInsetPadding": -1,
++            "bottomGap": 0,
++            "transparency": 1,
++            "widgetTransparency": 1,
++            "squareCorners": false,
++            "noBackground": false,
++            "maximizeWidgetIcons": true,
++            "maximizeWidgetText": true,
++            "widgetPadding": 10,
++            "gothCornersEnabled": false,
++            "gothCornerRadiusOverride": false,
++            "gothCornerRadiusValue": 0,
++            "borderEnabled": false,
++            "borderColor": "surfaceText",
++            "borderOpacity": 1,
++            "borderThickness": 1,
++            "widgetOutlineEnabled": true,
++            "widgetOutlineColor": "primary",
++            "widgetOutlineOpacity": 0.2,
++            "widgetOutlineThickness": 1,
++            "fontScale": 1,
++            "iconScale": 1,
++            "autoHide": false,
++            "autoHideStrict": false,
++            "autoHideDelay": 250,
++            "showOnWindowsOpen": false,
++            "openOnOverview": false,
++            "visible": true,
++            "popupGapsAuto": true,
++            "popupGapsManual": 4,
++            "maximizeDetection": true,
++            "useOverlayLayer": false,
++            "scrollEnabled": true,
++            "scrollXBehavior": "focusWindow",
++            "scrollYBehavior": "workspace",
++            "shadowIntensity": 0,
++            "shadowOpacity": 60,
++            "shadowColorMode": "default",
++            "shadowCustomColor": "#000000",
++            "clickThrough": false,
++            "hoverPopouts": false,
++            "hoverPopoutDelay": 150,
++            "followInterfaceStyle": false,
++            "widgetFollowInterfaceStyle": true,
++            "widgetStyle": "flat",
++            "dot": false
++        },
++        {
++            "id": "dot1794762895562",
++            "name": "Dot",
++            "enabled": false,
++            "position": 0,
++            "screenPreferences": [
++                "all"
++            ],
++            "showOnLastDisplay": true,
++            "leftWidgets": [
++                {
++                    "id": "workspaceSwitcher",
++                    "enabled": true,
++                    "showWorkspaceIndex": true,
++                    "showWorkspaceApps": true,
++                    "maxWorkspaceIcons": 4,
++                    "workspaceFollowFocus": true,
++                    "showOccupiedWorkspacesOnly": true
++                },
++                "focusedWindow"
++            ],
++            "centerWidgets": [
++                "music",
++                "clock",
++                "weather"
++            ],
++            "rightWidgets": [
++                {
++                    "id": "systemTray",
++                    "enabled": true,
++                    "trayPopupSingleLine": true
++                },
++                "clipboard",
++                {
++                    "id": "notificationButton",
++                    "enabled": true
++                },
++                {
++                    "id": "dankKDEConnect",
++                    "enabled": true
++                },
++                {
++                    "enabled": true,
++                    "id": "sysmon",
++                    "popout": "processes",
++                    "metrics": [
++                        {
++                            "device": "cpu",
++                            "vals": [
++                                "usage"
++                            ]
++                        }
++                    ]
++                },
++                {
++                    "enabled": true,
++                    "id": "sysmon",
++                    "popout": "processes",
++                    "metrics": [
++                        {
++                            "device": "memory",
++                            "vals": [
++                                "used"
++                            ]
++                        }
++                    ]
++                },
++                {
++                    "id": "controlCenterButton",
++                    "enabled": true,
++                    "showMicPercent": true
++                }
++            ],
++            "spacing": 4,
++            "innerPadding": 4,
++            "barInsetPadding": -1,
++            "bottomGap": 0,
++            "transparency": 0,
++            "widgetTransparency": 1,
++            "squareCorners": false,
++            "noBackground": false,
++            "maximizeWidgetIcons": false,
++            "maximizeWidgetText": false,
++            "widgetPadding": 10,
++            "gothCornersEnabled": false,
++            "gothCornerRadiusOverride": false,
++            "gothCornerRadiusValue": 0,
++            "borderEnabled": false,
++            "borderColor": "surfaceText",
++            "borderOpacity": 1,
++            "borderThickness": 1,
++            "widgetOutlineEnabled": true,
++            "widgetOutlineColor": "primary",
++            "widgetOutlineOpacity": 1,
++            "widgetOutlineThickness": 1,
++            "fontScale": 1,
++            "iconScale": 1,
++            "autoHide": false,
++            "autoHideStrict": false,
++            "autoHideDelay": 250,
++            "showOnWindowsOpen": false,
++            "openOnOverview": false,
++            "visible": true,
++            "popupGapsAuto": true,
++            "popupGapsManual": 4,
++            "maximizeDetection": true,
++            "useOverlayLayer": false,
++            "scrollEnabled": true,
++            "scrollXBehavior": "focusWindow",
++            "scrollYBehavior": "workspace",
++            "shadowIntensity": 0,
++            "shadowOpacity": 60,
++            "shadowColorMode": "default",
++            "shadowCustomColor": "#000000",
++            "clickThrough": false,
++            "hoverPopouts": false,
++            "hoverPopoutDelay": 150,
++            "followInterfaceStyle": false,
++            "widgetFollowInterfaceStyle": true,
++            "dot": true,
++            "islandCompactThickness": 42,
++            "islandSatelliteGap": 16
++        }
++    ],
++    blurBorderColor: "primary",
++    blurBorderEnabled: true,
++    blurBorderOpacity: 1,
++    blurEnabled: true,
++    blurStrength: 40,
++    builtInPluginSettings: {
++        "dms_settings_search": {
++            "trigger": "?",
++            "enabled": false
++        },
++        "dms_clipboard_search": {
++            "trigger": "cb",
++            "enabled": false
++        },
++        "dms_colorpicker": {
++            "enabled": false
++        },
++        "dms_sysmon": {
++            "enabled": false
++        },
++        "dms_notepad": {
++            "enabled": false
++        },
++        "dms_settings": {
++            "enabled": false
++        },
++        "dms_power": {
++            "trigger": "pw",
++            "enabled": false
++        },
++        "dms_qr_generator": {
++            "trigger": "qrg",
++            "enabled": false
++        },
++        "dms_vpn": {
++            "enabled": false
++        }
++    },
++    centeringMode: "geometric",
++    clockFormat: "24h",
++    compositorAnimationPreset: "stock",
++    controlCenterColumns: 8,
++    controlCenterTileColorMode: "primaryContainer",
++    controlCenterWidgets: [
++        {
++            "id": "user",
++            "enabled": true,
++            "w": 5,
++            "h": 1
++        },
++        {
++            "id": "settings",
++            "enabled": true,
++            "w": 1,
++            "h": 1,
++            "small": true
++        },
++        {
++            "id": "lock",
++            "enabled": true,
++            "w": 1,
++            "h": 1,
++            "small": true
++        },
++        {
++            "id": "power",
++            "enabled": true,
++            "w": 1,
++            "h": 1,
++            "small": true
++        },
++        {
++            "id": "brightnessSlider",
++            "enabled": true,
++            "w": 4,
++            "h": 1,
++            "small": true
++        },
++        {
++            "id": "volumeSlider",
++            "enabled": true,
++            "w": 4,
++            "h": 1,
++            "small": true
++        },
++        {
++            "id": "wifi",
++            "enabled": true,
++            "w": 4,
++            "h": 1
++        },
++        {
++            "id": "bluetooth",
++            "enabled": true,
++            "w": 4,
++            "h": 1
++        },
++        {
++            "id": "audioOutput",
++            "enabled": true,
++            "w": 4,
++            "h": 1
++        },
++        {
++            "id": "audioInput",
++            "enabled": true,
++            "w": 4,
++            "h": 1
++        },
++        {
++            "id": "darkMode",
++            "enabled": true,
++            "w": 2,
++            "h": 1
++        },
++        {
++            "id": "nightMode",
++            "enabled": true,
++            "w": 2,
++            "h": 1
++        },
++        {
++            "id": "doNotDisturb",
++            "enabled": true,
++            "w": 2,
++            "h": 1
++        },
++        {
++            "id": "idleInhibitor",
++            "enabled": true,
++            "w": 2,
++            "h": 1
++        },
++        {
++            "id": "battery",
++            "enabled": true,
++            "w": 4,
++            "h": 1
++        },
++        {
++            "id": "diskUsage",
++            "enabled": true,
++            "w": 4,
++            "h": 1
++        },
++        {
++            "id": "runningApps",
++            "enabled": true,
++            "w": 7,
++            "h": 1,
++            "small": true
++        },
++        {
++            "id": "edit",
++            "enabled": true,
++            "w": 1,
++            "h": 1,
++            "small": true
++        }
++    ],
++    currentThemeCategory: "dynamic",
++    currentThemeName: "dynamic",
++    cursorSettings: {
++        "theme": "Kawaii",
++        "size": 52,
++        "niri": {
++            "hideWhenTyping": false,
++            "hideAfterInactiveMs": 0
++        },
++        "hyprland": {
++            "hideOnKeyPress": true,
++            "hideOnTouch": true,
++            "inactiveTimeout": 0
++        },
++        "mango": {
++            "cursorHideTimeout": 0
++        }
++    },
++    dankLauncherV2Fullscreen: true,
++    dankLauncherV2ShowFooter: false,
++    dankLauncherV2Size: "large",
++    density: "spacious",
++    displayShowDisconnected: true,
++    dockConfigs: [
++        {
++            "id": "dock",
++            "name": "Dock",
++            "enabled": true,
++            "screenPreferences": [
++                "all"
++            ],
++            "showOnLastDisplay": true,
++            "position": 2,
++            "mode": "taskbar",
++            "middleClickAction": "launch",
++            "taskbarAlign": "start",
++            "widgetExpansion": "popout",
++            "iconSize": 48,
++            "spacing": 8,
++            "itemSpacing": 4,
++            "margin": 0,
++            "notch": false,
++            "bottomGap": 0,
++            "transparency": 0.8,
++            "followInterfaceStyle": true,
++            "autoHide": false,
++            "smartAutoHide": false,
++            "useOverlayLayer": false,
++            "editOnRightClick": false,
++            "showEditWidgetsInContextMenu": true,
++            "showOnFullscreen": false,
++            "openOnOverview": false,
++            "groupByApp": true,
++            "separatePinnedAndRunningApps": false,
++            "showRunningApps": true,
++            "restoreSpecialWorkspaceOnClick": false,
++            "isolateDisplays": true,
++            "indicatorStyle": "circle",
++            "borderEnabled": false,
++            "borderColor": "surfaceText",
++            "borderOpacity": 1,
++            "borderThickness": 1,
++            "launcherEnabled": true,
++            "launcherLogoMode": "os",
++            "launcherLogoCustomPath": "",
++            "launcherLogoColorOverride": "",
++            "launcherLogoSizeOffset": 0,
++            "launcherLogoBrightness": 0.5,
++            "launcherLogoContrast": 1,
++            "maxVisibleApps": 0,
++            "maxVisibleRunningApps": 0,
++            "showOverflowBadge": true,
++            "showTrash": true,
++            "trashFileManager": "dolphin",
++            "trashCustomCommand": "",
++            "magnification": false,
++            "magnificationScale": 130,
++            "magnificationProfile": "parabolic",
++            "magnificationExpand": false,
++            "hoverBounce": false,
++            "order": [],
++            "widgets": [
++                {
++                    "id": "dock_launcher",
++                    "widgetId": "dockLauncher",
++                    "enabled": true
++                },
++                {
++                    "id": "dock_shortcuts",
++                    "widgetId": "keyboardShortcuts",
++                    "enabled": true
++                },
++                {
++                    "id": "dock_gap",
++                    "widgetId": "spacer",
++                    "enabled": true,
++                    "size": 20
++                },
++                {
++                    "id": "dock_apps",
++                    "widgetId": "appsDock",
++                    "enabled": true,
++                    "appsDockColorizeActive": false
++                },
++                {
++                    "id": "dock_fill",
++                    "widgetId": "spacer",
++                    "enabled": true,
++                    "fill": true
++                },
++                {
++                    "id": "dock_trash",
++                    "widgetId": "dockTrash",
++                    "enabled": true
++                }
++            ]
++        }
++    ],
++    foregroundLayerTransparency: 0.8,
++    frameBarInsetPadding: 1,
++    frameBarSize: 32,
++    frameEnabled: true,
++    frameLauncherArcExtender: true,
++    frameLauncherEmergeSide: "left",
++    frameRounding: 15,
++    frameThickness: 10,
++    hyprlandBlurDropsSpeed: 0,
++    hyprlandBlurProportional: true,
++    hyprlandBlurVariant: "drops",
++    hyprlandGlowRenderPower: 4,
++    hyprlandGroupbarMiddleClickClose: false,
++    hyprlandLayoutGapsOutOverride: 10,
++    hyprlandLayoutGapsOverride: 10,
++    hyprlandLayoutRadiusOverride: 10,
++    hyprlandResizeOnBorder: true,
++    hyprlandWobbleDamping: 643,
++    hyprlandWobbleIntensity: 100,
++    hyprlandWobbleStiffness: 521,
++    launcherPluginVisibility: {
++        "dms_qr_generator": {
++            "allowWithoutTrigger": false
++        },
++        "dms_vpn": {
++            "allowWithoutTrigger": false
++        },
++        "dms_power": {
++            "allowWithoutTrigger": false
++        }
++    },
++    m3ElevationColorMode: "primary",
++    m3ElevationIntensity: 10,
++    m3ElevationOpacity: 100,
++    matugenScheme: "scheme-vibrant",
++    matugenSpec: "2025",
++    motionDuration: 0,
++    motionEffect: 2,
++    muteSoundsWhenMediaPlaying: false,
++    networkPreference: "ethernet",
++    notificationFocusedMonitor: true,
++    notificationOverlayEnabled: true,
++    osdAlwaysShowValue: true,
++    osdPowerProfileEnabled: true,
++    popupTransparency: 0.5,
++    radiusStrength: 37,
++    registryThemeVariants: {
++        "joziCityNights": {
++            "dark": {
++                "flavor": "nights",
++                "accent": "pink"
++            }
++        }
++    },
++    screenPreferences: {
++        "wallpaper": [
++            "all"
++        ]
++    },
++    soundLogin: true,
++    spotlightSectionViewModes: {
++        "apps": "icons"
++    },
++    springBounce: 0,
++    textRenderQuality: 4,
++    textRenderType: 1,
++    useAutoLocation: true,
++    useSystemSoundTheme: true,
++    widgetColorMode: "colorful",
++    windSpeedUnit: "ms"
++};
++
++for (var overrideKey in DEFAULT_OVERRIDES) {
++    if (overrideKey in SPEC)
++        SPEC[overrideKey] = Object.assign({}, SPEC[overrideKey], {
++            def: DEFAULT_OVERRIDES[overrideKey]
++        });
++}
++
+ function getValidKeys() {
+     return Object.keys(SPEC).filter(function (k) {
+         return SPEC[k].persist !== false;

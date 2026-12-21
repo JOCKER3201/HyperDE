@@ -1,0 +1,55 @@
+Raise the default thread stack size on musl before Qt starts any thread.
+
+musl uses 128 KiB thread stacks unless the program or a library loaded at
+startup requests more via PT_GNU_STACK. Qt does (2 MiB), but the dms host
+binary dlopen()s this runtime and with it Qt, which is too late, and
+QQuickPixmapReader overflows its stack while scaling an image (SIGSEGV).
+
+diff --git a/src/capi.cpp b/src/capi.cpp
+index 6a4b5d8..8fb8e07 100644
+--- a/src/capi.cpp
++++ b/src/capi.cpp
+@@ -1,11 +1,42 @@
+ #include <dux-qt-runtime/dux_qt_runtime.h>
+ 
++#if defined(__linux__) && !defined(__GLIBC__)
++#include <pthread.h>
++#endif
++
+ #include "build.hpp"
+ #include "launch/main.hpp"
+ 
++namespace {
++
++// musl gives new threads a 128 KiB stack unless the program or a library
++// loaded at startup asks for more through PT_GNU_STACK. Qt asks for 2 MiB,
++// but a host that dlopen()s this runtime (the Go dms binary) loads Qt too
++// late for that, so Qt worker threads, e.g. QQuickPixmapReader scaling an
++// image, overflow 128 KiB. Raise the default before Qt starts any thread.
++void ensureThreadStackSize() {
++#if defined(__linux__) && !defined(__GLIBC__)
++	constexpr size_t minStackSize = 2 * 1024 * 1024;
++	pthread_attr_t attr;
++	if (pthread_getattr_default_np(&attr) != 0) return;
++	size_t size = 0;
++	if (pthread_attr_getstacksize(&attr, &size) == 0 && size < minStackSize
++	    && pthread_attr_setstacksize(&attr, minStackSize) == 0)
++	{
++		pthread_setattr_default_np(&attr);
++	}
++	pthread_attr_destroy(&attr);
++#endif
++}
++
++} // namespace
++
+ extern "C" {
+ 
+-int dqr_main(int argc, char** argv) { return qs::launch::main(argc, argv); }
++int dqr_main(int argc, char** argv) {
++	ensureThreadStackSize();
++	return qs::launch::main(argc, argv);
++}
+ 
+ const char* dqr_version(void) { return QS_VERSION; }
+ 

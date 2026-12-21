@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JOCKER3201 <58137709+JOCKER3201@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:39:38 +0100
+Subject: [PATCH] Let a launcher on the dock edge emerge beside the dock
+
+A connected launcher that emerges from the edge a dock sits on retracted
+the dock and took its place. With the new "Emerge beside the dock" frame
+option (on by default) a dock that reserves space stays visible and the
+launcher, its arc extender and a fullscreen launcher start at the dock's
+inner edge instead; the frame joins the two with its usual fillets. An
+auto-hiding dock still retracts as before.
+
+Applies on top of the launcher-side-edges and launcher-fullscreen patches.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ quickshell/Common/SettingsData.qml            |  1 +
+ quickshell/Common/settings/ConfigProfiles.js  |  2 +-
+ quickshell/Common/settings/SettingsSpec.js    |  3 +++
+ .../DLauncherV2/DLauncherV2ModalHost.qml      | 19 +++++++++++--------
+ quickshell/Modules/Settings/DBarTab.qml       | 10 ++++++++++
+ 5 files changed, 26 insertions(+), 9 deletions(-)
+
+diff --git a/quickshell/Common/SettingsData.qml b/quickshell/Common/SettingsData.qml
+index 48acca685..ba7693f71 100644
+--- a/quickshell/Common/SettingsData.qml
++++ b/quickshell/Common/SettingsData.qml
+@@ -460,6 +460,7 @@ Singleton {
+     property bool frameLauncherArcExtender: Spec.SPEC.frameLauncherArcExtender.def
+     onFrameLauncherArcExtenderChanged: saveSettings()
+     property bool frameLauncherEdgeHover: Spec.SPEC.frameLauncherEdgeHover.def
++    property bool frameLauncherBesideDock: Spec.SPEC.frameLauncherBesideDock.def
+     onFrameLauncherEdgeHoverChanged: saveSettings()
+     readonly property string frameModalEmergeSide: frameLauncherEmergeSide === "top" ? "bottom" : "top"
+     property string frameMode: Spec.SPEC.frameMode.def
+diff --git a/quickshell/Common/settings/ConfigProfiles.js b/quickshell/Common/settings/ConfigProfiles.js
+index 91263bd2d..ab2a4cbe8 100644
+--- a/quickshell/Common/settings/ConfigProfiles.js
++++ b/quickshell/Common/settings/ConfigProfiles.js
+@@ -37,7 +37,7 @@ var SETTINGS_MAP = {
+     interface_style: ["radiusStrength", "radiusMode", "screenCornersEnabled", "screenCornerRadius", "screenCornersOverFullscreen", "fixedRadius", "scrollbarsEnabled", "scrollShadowsEnabled", "switchStateIcons", "blurBorderEnabled", "blurBorderColor", "blurBorderCustomColor", "blurBorderOpacity", "popupTransparency", "floatingWindowSyncGlobal", "floatingWindowTitleBars", "settingsWindowLayout", "settingsWindowSidebarTone", "floatingWindowTransparency", "floatingWindowForegroundLayers", "floatingWindowForegroundTransparency", "hostSurfaceColor", "hostSurfaceCustomColor", "cardSurfaceColor", "cardSurfaceCustomColor", "chipSurfaceColor", "chipSurfaceCustomColor", "chipSurfaceNestedColor", "chipSurfaceNestedCustomColor", "widgetBackgroundColor", "widgetBackgroundCustomColor", "widgetBackgroundCustomStrength", "widgetColorMode", "widgetIconColor", "widgetIconCustomColor", "widgetActiveColor", "widgetActiveCustomColor", "controlCenterTileColorMode", "buttonColorMode", "containerSaturation", "blurEnabled", "blurStrength", "blurForegroundLayers", "foregroundLayerTransparency", "blurLayerOutlineOpacity", "focusRingEnabled", "focusRingWidth", "focusRingColor", "controlCenterIconScale", "systemTrayIconTintMode", "systemTrayIconTintSaturation", "systemTrayIconTintStrength", "dankLauncherV2BorderEnabled", "dankLauncherV2BorderThickness", "dankLauncherV2BorderColor", "avatarRing", "modalDarkenBackground", "lockScreenInactiveColor", "notificationForegroundLayers", "density", "interfaceStyle", "sectionDividerOpacity", "tooltipSurfaceColor", "tooltipSurfaceCustomColor"],
+     shadows: ["popoutElevationEnabled", "m3ElevationEnabled", "m3ElevationIntensity", "m3ElevationOpacity", "m3ElevationColorMode", "m3ElevationLightDirection", "m3ElevationCustomColor", "modalElevationEnabled", "barElevationEnabled", "notificationPopupShadowEnabled"],
+     bar: ["hideFcitx5TrayIcon", "barConfigs", "barInsetPaddingShared", "barInsetPaddingSyncAll", "workspaceNameIcons", "batteryPopoutStyle", "batteryPopoutPowerStyle"],
+-    frame: ["connectedFrameBarStyleBackups", "frameEnabled", "frameThickness", "frameRounding", "frameBarSize", "frameShowOnOverview", "frameBlurEnabled", "frameCloseGaps", "frameLauncherEmergeSide", "frameLauncherArcExtender", "frameLauncherEdgeHover", "frameMode", "frameBarInsetPadding"],
++    frame: ["connectedFrameBarStyleBackups", "frameEnabled", "frameThickness", "frameRounding", "frameBarSize", "frameShowOnOverview", "frameBlurEnabled", "frameCloseGaps", "frameLauncherEmergeSide", "frameLauncherArcExtender", "frameLauncherEdgeHover", "frameLauncherBesideDock", "frameMode", "frameBarInsetPadding"],
+     dock: ["dockConfigs"],
+     desktop_widgets: ["desktopWidgetInstances", "desktopWidgetGroups", "desktopContextMenu"],
+     control_center: ["controlCenterWidgets", "controlCenterColumns", "controlCenterRows", "controlCenterEditLayout"],
+diff --git a/quickshell/Common/settings/SettingsSpec.js b/quickshell/Common/settings/SettingsSpec.js
+index 7eb8b0529..96d85fca1 100644
+--- a/quickshell/Common/settings/SettingsSpec.js
++++ b/quickshell/Common/settings/SettingsSpec.js
+@@ -2105,6 +2105,9 @@ var LOCAL_SPEC = {
+     frameLauncherEdgeHover: {
+         def: false
+     },
++    frameLauncherBesideDock: {
++        def: true
++    },
+     frameMode: {
+         def: "connected"
+     },
+diff --git a/quickshell/Modals/DLauncherV2/DLauncherV2ModalHost.qml b/quickshell/Modals/DLauncherV2/DLauncherV2ModalHost.qml
+index e10baa7ef..13f22fa0e 100644
+--- a/quickshell/Modals/DLauncherV2/DLauncherV2ModalHost.qml
++++ b/quickshell/Modals/DLauncherV2/DLauncherV2ModalHost.qml
+@@ -120,7 +120,7 @@ Item {
+             return 0;
+         const band = Math.max(SettingsData.frameEdgeInsetForSide(effectiveScreen, side), ShellLayout.edge(effectiveScreen, side)?.reservation ?? 0);
+         // A connected launcher retracts the dock on its own edge and covers that space too.
+-        const dockRetracts = frameOwnsConnectedChrome && resolvedConnectedBarSide === side;
++        const dockRetracts = _dockBlocksEmergence && resolvedConnectedBarSide === side;
+         const dock = SettingsData.dockOccupiesSide(effectiveScreen, side) && !dockRetracts ? SettingsData.dockReservationForEdge(effectiveScreen, side) : 0;
+         return band + dock;
+     }
+@@ -148,7 +148,10 @@ Item {
+         return SettingsData.dockOccupiesSide(root.effectiveScreen, side);
+     }
+ 
+-    readonly property bool _dockBlocksEmergence: frameOwnsConnectedChrome && _dockOccupiesSide(resolvedConnectedBarSide)
++    // With frameLauncherBesideDock a dock that reserves space stays on the launcher's
++    // edge and the launcher emerges from the dock's inner edge; otherwise the dock retracts.
++    readonly property real _besideDockInset: frameOwnsConnectedChrome && SettingsData.frameLauncherBesideDock && _dockOccupiesSide(resolvedConnectedBarSide) ? SettingsData.dockReservationForEdge(effectiveScreen, resolvedConnectedBarSide) : 0
++    readonly property bool _dockBlocksEmergence: frameOwnsConnectedChrome && _dockOccupiesSide(resolvedConnectedBarSide) && _besideDockInset <= 0
+ 
+     function _frameEdgeInset(side) {
+         if (!effectiveScreen || !frameConnected)
+@@ -167,8 +170,8 @@ Item {
+             {
+                 const insetL = SettingsData.frameEdgeInsetForSide(effectiveScreen, "left");
+                 const insetR = SettingsData.frameEdgeInsetForSide(effectiveScreen, "right");
+-                const insetT = SettingsData.frameEdgeInsetForSide(effectiveScreen, "top");
+-                const insetB = SettingsData.frameEdgeInsetForSide(effectiveScreen, "bottom");
++                const insetT = SettingsData.frameEdgeInsetForSide(effectiveScreen, "top") + (resolvedConnectedBarSide === "top" ? _besideDockInset : 0);
++                const insetB = SettingsData.frameEdgeInsetForSide(effectiveScreen, "bottom") + (resolvedConnectedBarSide === "bottom" ? _besideDockInset : 0);
+                 const usable = Math.max(0, screenWidth - insetL - insetR);
+                 const usableH = Math.max(0, screenHeight - insetT - insetB);
+                 return {
+@@ -183,7 +186,7 @@ Item {
+                 const insetB = SettingsData.frameEdgeInsetForSide(effectiveScreen, "bottom");
+                 const usable = Math.max(0, screenHeight - insetT - insetB);
+                 return {
+-                    "x": resolvedConnectedBarSide === "left" ? SettingsData.frameEdgeInsetForSide(effectiveScreen, "left") : screenWidth - modalWidth - SettingsData.frameEdgeInsetForSide(effectiveScreen, "right"),
++                    "x": resolvedConnectedBarSide === "left" ? SettingsData.frameEdgeInsetForSide(effectiveScreen, "left") + _besideDockInset : screenWidth - modalWidth - SettingsData.frameEdgeInsetForSide(effectiveScreen, "right") - _besideDockInset,
+                     "y": insetT + Math.max(0, (usable - modalHeight) / 2)
+                 };
+             }
+@@ -257,15 +260,15 @@ Item {
+     readonly property real _connectedChromeY: {
+         if (!launcherArcExtenderActive)
+             return alignedY;
+-        return resolvedConnectedBarSide === "top" ? Theme.snap(SettingsData.frameEdgeInsetForSide(effectiveScreen, "top"), dpr) : alignedY;
++        return resolvedConnectedBarSide === "top" ? Theme.snap(SettingsData.frameEdgeInsetForSide(effectiveScreen, "top") + _besideDockInset, dpr) : alignedY;
+     }
+     readonly property real _connectedChromeHeight: {
+         if (!launcherArcExtenderActive)
+             return alignedHeight;
+         if (resolvedConnectedBarSide === "top")
+-            return Theme.snap(Math.max(alignedHeight, alignedY + alignedHeight - SettingsData.frameEdgeInsetForSide(effectiveScreen, "top")), dpr);
++            return Theme.snap(Math.max(alignedHeight, alignedY + alignedHeight - SettingsData.frameEdgeInsetForSide(effectiveScreen, "top") - _besideDockInset), dpr);
+         if (resolvedConnectedBarSide === "bottom")
+-            return Theme.snap(Math.max(alignedHeight, screenHeight - SettingsData.frameEdgeInsetForSide(effectiveScreen, "bottom") - alignedY), dpr);
++            return Theme.snap(Math.max(alignedHeight, screenHeight - SettingsData.frameEdgeInsetForSide(effectiveScreen, "bottom") - _besideDockInset - alignedY), dpr);
+         return alignedHeight;
+     }
+     readonly property real contentSurfaceHeight: launcherArcExtenderActive ? _connectedChromeHeight : alignedHeight
+diff --git a/quickshell/Modules/Settings/DBarTab.qml b/quickshell/Modules/Settings/DBarTab.qml
+index 7b85e694f..e93c6a6c1 100644
+--- a/quickshell/Modules/Settings/DBarTab.qml
++++ b/quickshell/Modules/Settings/DBarTab.qml
+@@ -454,6 +454,16 @@ Item {
+                     }
+                 }
+ 
++                SettingsToggleRow {
++                    settingKey: "frameLauncherBesideDock"
++                    tags: ["frame", "connected", "launcher", "dock", "emerge", "beside", "hide", "retract"]
++                    visible: SettingsData.frameMode === "connected"
++                    text: I18n.tr("Emerge beside the dock")
++                    description: I18n.tr("On the dock's edge the launcher slides out next to the dock instead of hiding it", "frame launcher beside dock toggle description")
++                    checked: SettingsData.frameLauncherBesideDock
++                    onToggled: checked => SettingsData.set("frameLauncherBesideDock", checked)
++                }
++
+                 SettingsToggleRow {
+                     settingKey: "frameLauncherArcExtender"
+                     tags: ["frame", "connected", "launcher", "arc", "extender", "center"]

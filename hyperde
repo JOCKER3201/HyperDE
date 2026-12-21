@@ -1,0 +1,984 @@
+#!/usr/bin/python3
+"""HyperDE: a Hyprland session that starts and looks after its desktop shell.
+
+HyperDE ties Hyprland, DankMaterialShell and the mpvbackground daemon into
+one session, the way Proton ties Wine and its components into one tool. Its
+build installs its own copies of them under /usr/lib/hyperde, every component
+in a prefix of its own laid out like /usr (/usr/lib/hyperde/hyprland/bin,
+/usr/lib/hyperde/dms/bin, ...), and the session puts those first in PATH and
+XDG_DATA_DIRS, so the system's Hyprland and DMS stay as they are for other
+sessions.
+
+The components keep their settings in $XDG_CONFIG_HOME/hyperde/<component>
+(hyprland, dms, mpvbackground). A session that finds no
+$XDG_CONFIG_HOME/hyperde creates it from HyperDE's defaults; once it exists,
+HyperDE copies nothing into it but Hyprland's config file when that is
+missing, since Hyprland cannot start without it. The settings other sessions
+keep in their own directories (~/.config/hypr, ~/.config/dms, ...) are never
+used.
+
+`hyperde` runs Hyprland through start-hyprland (Hyprland's crash watchdog)
+with the session's own config file and waits until the compositor answers on
+its IPC socket. It then has Hyprland run `hyperde report-env` (through
+`hyprctl eval`, or the exec dispatcher with a hyprlang config), which hands
+HyperDE the environment Hyprland gives its children (DISPLAY, the config's
+hl.env values) whatever the config file holds. The configured services then
+start with that environment, DankMaterialShell (`dms run`) and the
+mpvbackground daemon (video screensaver and wallpaper) by default. A service that crashes is started again after
+a short pause, one that exits cleanly stays down, and all of them stop when
+the compositor ends.
+
+`hyperde ctl [SERVICE [start|stop|restart|toggle|status]]` controls the
+services of the running session through its control socket ($HYPERDE_SOCKET).
+"""
+
+import argparse
+import collections
+import dataclasses
+import json
+import logging
+import os
+import pathlib
+import selectors
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import tomllib
+
+VERSION = "0.0.1"
+
+# The build installs every component in its own prefix under this directory
+# (Hyprland in /usr/lib/hyperde/hyprland, ...); HYPERDE_ROOT overrides it
+# (tests, a staged build).
+DEFAULT_ROOT = "/usr/lib/hyperde"
+
+# HyperDE's own prefix and the session's main programs go first in PATH and
+# XDG_DATA_DIRS, the other prefixes after them by name.
+COMPONENT_ORDER = ("hyperde", "hyprland", "dms", "mpvbackground")
+
+# Components that keep settings, each in $XDG_CONFIG_HOME/hyperde/<name>, and
+# the variable that points the component there. Hyprland gets its config file
+# on the command line and in HYPRLAND_CONFIG instead.
+SETTINGS = {
+    "hyprland": None,
+    "dms": "DMS_CONFIG_DIR",
+    "mpvbackground": "MPVBACKGROUND_CONFIG_DIR",
+}
+
+# The files DMS writes for Hyprland in <Hyprland's settings>/dms, which
+# hyprland.lua requires; HyperDE creates empty ones until DMS writes them, so
+# the first start of a new user's session loads its config without errors.
+DMS_HYPRLAND_FILES = ("colors", "cursor", "input", "layout", "outputs", "binds", "binds-user", "windowrules", "animations")
+
+# Set by the shell that ran `hyperde report-env`, not by Hyprland.
+SHELL_ONLY_VARIABLES = frozenset({"PWD", "OLDPWD", "SHLVL", "_"})
+
+# An environment report carries a whole environment.
+MAX_REQUEST = 1 << 20
+
+DEFAULT_SERVICES = [
+    {"name": "dms", "command": ["dms", "run"]},
+    {"name": "mpvbackground", "command": ["mpvbackground-daemon"], "restart_delay": 1},
+]
+
+log = logging.getLogger("hyperde")
+
+
+class ConfigError(Exception):
+    pass
+
+
+@dataclasses.dataclass
+class ServiceSpec:
+    name: str
+    command: list
+    # A crash (non-zero exit) starts the service again after restart_delay
+    # seconds, unless it already crashed max_restarts times within
+    # restart_window seconds.
+    restart_delay: float = 2.0
+    max_restarts: int = 5
+    restart_window: float = 60.0
+
+
+@dataclasses.dataclass
+class Config:
+    hyprland_config: pathlib.Path
+    compositor: list
+    hyprctl: list
+    services: list
+    stop_timeout: float = 5.0
+    # How long the services wait for Hyprland's environment report before
+    # they start with the session's own environment.
+    env_timeout: float = 10.0
+
+
+def xdg_dir(variable, fallback):
+    value = os.environ.get(variable, "")
+    return pathlib.Path(value) if value else pathlib.Path.home() / fallback
+
+
+def expand_path(value):
+    return pathlib.Path(os.path.expandvars(os.path.expanduser(value)))
+
+
+def settings_home():
+    """Where HyperDE keeps its own settings and those of its components."""
+    return xdg_dir("XDG_CONFIG_HOME", ".config") / "hyperde"
+
+
+def default_config_path():
+    return settings_home() / "config.toml"
+
+
+def default_hyprland_config():
+    """Hyprland's config file in the session's settings directory."""
+    return settings_home() / "hyprland" / "hyprland.lua"
+
+
+def install_root():
+    return pathlib.Path(os.environ.get("HYPERDE_ROOT") or DEFAULT_ROOT)
+
+
+def component_prefixes(root):
+    """The components' prefixes under root: COMPONENT_ORDER first, then the rest
+    by name."""
+    try:
+        names = sorted(entry.name for entry in root.iterdir() if entry.is_dir())
+    except OSError:
+        return []
+    first = [name for name in COMPONENT_ORDER if name in names]
+    return [root / name for name in first + [name for name in names if name not in first]]
+
+
+def prepend_path(entry, value):
+    """A PATH-like list with entry first and no second copy of it."""
+    return ":".join([entry] + [part for part in value.split(":") if part and part != entry])
+
+
+def valid_variable(name, value):
+    """Whether name=value can go into a process environment."""
+    return isinstance(name, str) and isinstance(value, str) and bool(name) and "=" not in name and "\0" not in name and "\0" not in value
+
+
+def original_environment():
+    """The environment this process started with, before Python changed it
+    (PEP 538 sets LC_CTYPE when the locale is C)."""
+    try:
+        data = pathlib.Path("/proc/self/environ").read_bytes()
+    except OSError:
+        return dict(os.environ)
+    env = {}
+    for item in data.split(b"\0"):
+        name, separator, value = item.partition(b"=")
+        if separator and name:
+            env[os.fsdecode(name)] = os.fsdecode(value)
+    return env
+
+
+def components(root):
+    """The component versions the build recorded, as (name, version) pairs."""
+    try:
+        lines = (root / "hyperde" / "share" / "hyperde" / "components").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return []
+    pairs = []
+    for line in lines:
+        parts = line.split(None, 1)
+        if len(parts) == 2 and not line.startswith("#"):
+            pairs.append((parts[0], parts[1].strip()))
+    return pairs
+
+
+def version_text():
+    lines = [f"HyperDE {VERSION}"]
+    lines += [f"  {name} {version}" for name, version in components(install_root())]
+    return "\n".join(lines)
+
+
+# --- the components' settings ---------------------------------------------
+
+
+def copy_missing(source, target):
+    """Copy the files and symbolic links under source that target lacks,
+    keeping links as links and never replacing anything; the number copied."""
+    copied = 0
+    for directory, subdirs, files in os.walk(source):
+        destination = target / pathlib.Path(directory).relative_to(source)
+        destination.mkdir(parents=True, exist_ok=True)
+        for name in subdirs + files:
+            entry, copy = pathlib.Path(directory) / name, destination / name
+            if copy.exists() or copy.is_symlink():
+                continue
+            if entry.is_symlink():
+                copy.symlink_to(os.readlink(entry))
+            elif entry.is_file():
+                shutil.copy2(entry, copy)
+            else:
+                continue
+            copied += 1
+    return copied
+
+
+def link_base_config(hyprland_dir, base):
+    """hyprland_dir/hyperde-base points at HyperDE's base Hyprland config, so
+    the user's hyprland.lua can require("hyperde-base.defaults") and DMS, which
+    follows require() when it reads the config, sees the same files."""
+    link = hyprland_dir / "hyperde-base"
+    if not base.is_dir():
+        return
+    if link.is_symlink():
+        if pathlib.Path(os.readlink(link)) == base:
+            return
+        link.unlink()
+    elif link.exists():
+        log.warning("%s is not a link to %s; leaving it as it is", link, base)
+        return
+    link.symlink_to(base)
+
+
+def prepare_settings(root):
+    """Give the components their settings directories in settings_home().
+
+    Only a session that finds no settings_home() fills it, with HyperDE's
+    defaults (config/<name>/skel in HyperDE's prefix). They are put together
+    next to it and moved into place in one step, so a copy cut short never
+    passes for the user's settings. After that HyperDE copies nothing: a start
+    only adds what the session needs and the directory lacks (the components'
+    directories, the empty DMS files hyprland.lua loads, the link to HyperDE's
+    base config) and never replaces a file."""
+    home = settings_home()
+    config = root / "hyperde" / "share" / "hyperde" / "config"
+    if not home.exists() and not home.is_symlink():
+        staging = home.with_name(f".{home.name}.new")
+        shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir(parents=True)
+        copied = 0
+        for name in SETTINGS:
+            skel = config / name / "skel"
+            if skel.is_dir():
+                copied += copy_missing(skel, staging / name)
+        try:
+            staging.rename(home)
+        except OSError:
+            shutil.rmtree(staging, ignore_errors=True)
+            # Another session of this user created it first.
+            if not home.is_dir():
+                raise
+        else:
+            log.info("created %s from HyperDE's defaults (%d files)", home, copied)
+    for name in SETTINGS:
+        (home / name).mkdir(parents=True, exist_ok=True)
+    (home / "hyprland" / "dms").mkdir(exist_ok=True)
+    for name in DMS_HYPRLAND_FILES:
+        path = home / "hyprland" / "dms" / f"{name}.lua"
+        if not path.exists() and not path.is_symlink():
+            path.touch()
+    link_base_config(home / "hyprland", config / "hyprland" / "base")
+
+
+def restore_hyprland_config(root, path):
+    """Hyprland does not start without its config file, so a missing one in
+    the settings directory gets HyperDE's default, although prepare_settings
+    copies nothing into a directory that exists. Only that file comes back,
+    and a config file kept elsewhere (hyprland_config in config.toml) is the
+    user's business."""
+    if path != default_hyprland_config() or path.exists() or path.is_symlink():
+        return
+    default = root / "hyperde" / "share" / "hyperde" / "config" / "hyprland" / "skel" / "hyprland.lua"
+    if not default.is_file():
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(default, path)
+    log.warning("%s was missing, so it is HyperDE's default Hyprland config now", path)
+
+
+def _require(table, key, kind, where, default=None):
+    if key not in table:
+        return default
+    value = table[key]
+    if isinstance(value, bool) or not isinstance(value, kind):
+        raise ConfigError(f"{where}: '{key}' has the wrong type")
+    return value
+
+
+def _command(value, where):
+    if not isinstance(value, list) or not value or not all(isinstance(part, str) and part for part in value):
+        raise ConfigError(f"{where}: 'command' must be a non-empty list of strings")
+    return list(value)
+
+
+def load_config(path=None):
+    """The session settings: defaults, overridden by the TOML file if it exists."""
+    path = pathlib.Path(path) if path else default_config_path()
+    data = {}
+    if path.exists():
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+        except (OSError, tomllib.TOMLDecodeError) as error:
+            raise ConfigError(f"{path}: {error}") from error
+
+    hyprland_config = _require(data, "hyprland_config", str, str(path))
+    hyprland_config = expand_path(hyprland_config) if hyprland_config else default_hyprland_config()
+
+    compositor = data.get("compositor", ["start-hyprland", "--", "--config", "{config}"])
+    compositor = [part.replace("{config}", str(hyprland_config)) for part in _command(compositor, f"{path}: compositor")]
+    hyprctl = _command(data.get("hyprctl", ["hyprctl"]), f"{path}: hyprctl")
+
+    services = []
+    tables = data.get("service", DEFAULT_SERVICES)
+    if not isinstance(tables, list):
+        raise ConfigError(f"{path}: 'service' must be an array of tables ([[service]])")
+    for index, table in enumerate(tables):
+        where = f"{path}: service #{index + 1}"
+        if not isinstance(table, dict):
+            raise ConfigError(f"{where} is not a table")
+        name = _require(table, "name", str, where)
+        if not name or "/" in name or name in (".", ".."):
+            raise ConfigError(f"{where}: 'name' must be a plain non-empty name")
+        if any(spec.name == name for spec in services):
+            raise ConfigError(f"{where}: the name '{name}' is used twice")
+        spec = ServiceSpec(name=name, command=_command(table.get("command"), where))
+        for key, kind in (("restart_delay", (int, float)), ("max_restarts", int), ("restart_window", (int, float))):
+            value = _require(table, key, kind, where)
+            if value is not None:
+                if value < 0:
+                    raise ConfigError(f"{where}: '{key}' must not be negative")
+                setattr(spec, key, value)
+        services.append(spec)
+
+    timeouts = {}
+    for key, default in (("stop_timeout", 5.0), ("env_timeout", 10.0)):
+        value = _require(data, key, (int, float), str(path), default)
+        if value < 0:
+            raise ConfigError(f"{path}: '{key}' must not be negative")
+        timeouts[key] = float(value)
+    return Config(hyprland_config=hyprland_config, compositor=compositor, hyprctl=hyprctl, services=services, **timeouts)
+
+
+# --- the compositor instance -------------------------------------------------
+
+
+@dataclasses.dataclass
+class Instance:
+    signature: str
+    pid: int
+    wayland_socket: str
+
+
+def parent_pid(pid):
+    try:
+        stat = pathlib.Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return 0
+    # The command name may contain spaces and parentheses; the fields after it do not.
+    return int(stat[stat.rindex(")") + 2:].split()[1])
+
+
+def is_descendant(pid, ancestor):
+    for _ in range(64):
+        if pid == ancestor:
+            return True
+        if pid <= 1:
+            return False
+        pid = parent_pid(pid)
+    return False
+
+
+def process_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def find_instance(hyprctl, ancestor, runtime_dir, env=None):
+    """The Hyprland instance started by our compositor process, once its IPC socket exists."""
+    try:
+        result = subprocess.run(hyprctl + ["instances", "-j"], capture_output=True, text=True, timeout=5, check=False, env=env)
+        entries = json.loads(result.stdout) if result.returncode == 0 else []
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+        return None
+    for entry in entries if isinstance(entries, list) else []:
+        try:
+            signature, pid, wayland_socket = str(entry["instance"]), int(entry["pid"]), str(entry["wl_socket"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if not is_descendant(pid, ancestor):
+            continue
+        if not (runtime_dir / "hypr" / signature / ".socket.sock").exists():
+            continue
+        return Instance(signature, pid, wayland_socket)
+    return None
+
+
+def lua_string(text):
+    """text as a Lua string literal: quotes and backslashes escaped, control
+    characters as decimal escapes."""
+    out = []
+    for char in text:
+        if char in '"\\':
+            out.append("\\" + char)
+        elif ord(char) < 32 or ord(char) == 127:
+            out.append(f"\\{ord(char):03d}")
+        else:
+            out.append(char)
+    return '"' + "".join(out) + '"'
+
+
+# --- services ----------------------------------------------------------------
+
+
+class Service:
+    def __init__(self, spec, log_dir):
+        self.spec = spec
+        self.log_path = log_dir / f"{spec.name}.log"
+        self.proc = None
+        self.wanted = True
+        self.state = "waiting"
+        self.next_start = 0.0
+        self.crashes = collections.deque()
+        self.last_status = None
+
+    @property
+    def running(self):
+        return self.proc is not None
+
+    def start(self, env):
+        try:
+            with open(self.log_path, "ab", buffering=0) as logfile:
+                logfile.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} starting: {' '.join(self.spec.command)}\n".encode())
+                self.proc = subprocess.Popen(self.spec.command, env=env, stdin=subprocess.DEVNULL, stdout=logfile, stderr=subprocess.STDOUT, start_new_session=True)
+        except (OSError, ValueError) as error:
+            log.error("%s: cannot start %s: %s", self.spec.name, self.spec.command[0], error)
+            self.proc = None
+            self.state = "failed"
+            self.wanted = False
+            return False
+        self.state = "running"
+        log.info("%s: started (pid %d)", self.spec.name, self.proc.pid)
+        return True
+
+    def stop(self, timeout):
+        """Ends the process group of the service: SIGTERM, then SIGKILL after timeout.
+
+        DMS starts applications and autostart entries in sessions of their own
+        (QProcess::startDetached), so they keep running.
+        """
+        proc = self.proc
+        if proc is None:
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            proc.wait(timeout)
+        except subprocess.TimeoutExpired:
+            log.warning("%s: did not stop within %.0f s, killing it", self.spec.name, timeout)
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
+        self.last_status = proc.returncode
+        self.proc = None
+        log.info("%s: stopped", self.spec.name)
+
+    def reap(self, now):
+        """Notices that the process ended and decides whether it comes back."""
+        if self.proc is None or self.proc.poll() is None:
+            return
+        status = self.proc.returncode
+        self.proc = None
+        self.last_status = status
+        if not self.wanted:
+            self.state = "stopped"
+            return
+        if status == 0:
+            log.info("%s: exited cleanly, leaving it stopped", self.spec.name)
+            self.wanted = False
+            self.state = "stopped"
+            return
+        window = self.spec.restart_window
+        while self.crashes and now - self.crashes[0] > window:
+            self.crashes.popleft()
+        self.crashes.append(now)
+        if len(self.crashes) > self.spec.max_restarts:
+            log.error("%s: crashed %d times within %.0f s (last status %d); giving up", self.spec.name, len(self.crashes), window, status)
+            self.wanted = False
+            self.state = "failed"
+            return
+        log.warning("%s: exited with status %d; starting it again in %.1f s", self.spec.name, status, self.spec.restart_delay)
+        self.state = "waiting"
+        self.next_start = now + self.spec.restart_delay
+
+    def describe(self):
+        info = {"name": self.spec.name, "state": self.state}
+        if self.proc is not None:
+            info["pid"] = self.proc.pid
+        if self.last_status is not None:
+            info["last_status"] = self.last_status
+        return info
+
+
+# --- the session -------------------------------------------------------------
+
+
+class Session:
+    TICK = 0.25
+
+    def __init__(self, config, runtime_dir, state_dir):
+        self.config = config
+        self.runtime_dir = runtime_dir
+        self.state_dir = state_dir
+        self.root = install_root()
+        self.services = {spec.name: Service(spec, state_dir) for spec in config.services}
+        self.socket_path = runtime_dir / "hyperde" / f"{os.getpid()}.sock"
+        self.compositor = None
+        self.instance = None
+        self.instance_seen = 0.0
+        self.last_signature = None
+        self.next_discovery = 0.0
+        # Hyprland's environment per instance signature, as `hyperde
+        # report-env` sent it; the newest few only.
+        self.reported_env = {}
+        # The instance whose services started without a report.
+        self.fallback_signature = None
+        self.quit_signal = None
+        self.selector = selectors.DefaultSelector()
+
+    # The environment Hyprland starts with: the login session's, with the
+    # components' prefixes in front and the components pointed at their
+    # settings directories.
+    def base_env(self):
+        env = dict(os.environ)
+        path = env.get("PATH") or "/usr/bin:/bin"
+        data_dirs = env.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
+        for prefix in reversed(component_prefixes(self.root)):
+            if (prefix / "bin").is_dir():
+                path = prepend_path(str(prefix / "bin"), path)
+            if (prefix / "share").is_dir():
+                data_dirs = prepend_path(str(prefix / "share"), data_dirs)
+        env["PATH"] = path
+        env["XDG_DATA_DIRS"] = data_dirs
+        # The bundled DMS plugins; DMS (patches/dms/0009) reads its system
+        # plugins from this directory. The user's plugin directory still wins.
+        plugin_dir = self.root / "dms-plugins" / "share" / "dms-plugins"
+        if plugin_dir.is_dir():
+            env["DMS_SYSTEM_PLUGIN_DIR"] = str(plugin_dir)
+        for name, variable in SETTINGS.items():
+            if variable:
+                env[variable] = str(settings_home() / name)
+        env["HYPERDE_ROOT"] = str(self.root)
+        env.setdefault("XDG_CURRENT_DESKTOP", "Hyprland")
+        env.setdefault("XDG_SESSION_DESKTOP", "Hyprland")
+        env["XDG_SESSION_TYPE"] = "wayland"
+        # The explicit --config wins anyway; this keeps tools that read the
+        # variable on the same file.
+        env["HYPRLAND_CONFIG"] = str(self.config.hyprland_config)
+        env["HYPERDE_SOCKET"] = str(self.socket_path)
+        return env
+
+    # The environment of the services: what Hyprland reported (it gives its
+    # children DISPLAY and the config's hl.env values), or the base one.
+    def service_env(self):
+        reported = self.reported_env.get(self.instance.signature)
+        if reported is not None:
+            env = {name: value for name, value in reported.items() if name not in SHELL_ONLY_VARIABLES}
+        else:
+            env = self.base_env()
+        env["WAYLAND_DISPLAY"] = self.instance.wayland_socket
+        env["HYPRLAND_INSTANCE_SIGNATURE"] = self.instance.signature
+        env["HYPERDE_SOCKET"] = str(self.socket_path)
+        return env
+
+    def open_control_socket(self):
+        self.socket_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            self.socket_path.unlink()
+        except FileNotFoundError:
+            pass
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        server.bind(str(self.socket_path))
+        os.chmod(self.socket_path, 0o600)
+        server.listen(8)
+        server.setblocking(False)
+        self.selector.register(server, selectors.EVENT_READ, "control")
+        return server
+
+    def handle_client(self, server):
+        try:
+            client, _ = server.accept()
+        except BlockingIOError:
+            return
+        with client:
+            # The whole request gets 2 s, so a slow client cannot hold up the
+            # session's loop for longer.
+            deadline = time.monotonic() + 2
+            data = b""
+            try:
+                while not data.endswith(b"\n") and len(data) < MAX_REQUEST:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("the request took too long")
+                    client.settimeout(remaining)
+                    chunk = client.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+                request = json.loads(data or b"{}")
+            except (OSError, ValueError, RecursionError) as error:
+                reply = {"ok": False, "error": f"bad request: {error}"}
+            else:
+                try:
+                    reply = self.control(request)
+                except Exception as error:
+                    # A request must never end the desktop session.
+                    log.exception("control request failed")
+                    reply = {"ok": False, "error": f"request failed: {error}"}
+            try:
+                client.settimeout(2)
+                client.sendall(json.dumps(reply).encode() + b"\n")
+            except OSError:
+                pass
+
+    def control(self, request):
+        if not isinstance(request, dict):
+            return {"ok": False, "error": "a request is a JSON object"}
+        action = request.get("action", "status")
+        name = request.get("service")
+        if not isinstance(action, str) or (name is not None and not isinstance(name, str)):
+            return {"ok": False, "error": "'action' and 'service' must be strings"}
+        if action == "environment":
+            return self.accept_environment(request)
+        if not name:
+            if action != "status":
+                return {"ok": False, "error": "name a service"}
+            return {"ok": True, "services": [service.describe() for service in self.services.values()]}
+        service = self.services.get(name)
+        if service is None:
+            return {"ok": False, "error": f"no service named '{name}'", "services": sorted(self.services)}
+        if action == "toggle":
+            action = "stop" if service.running or service.state == "waiting" else "start"
+        if action in ("stop", "restart"):
+            service.wanted = False
+            service.stop(self.config.stop_timeout)
+            service.state = "stopped"
+        if action in ("start", "restart"):
+            service.wanted = True
+            # A running service stays as it is on "start".
+            if not service.running:
+                service.crashes.clear()
+                service.state = "waiting"
+                service.next_start = 0.0
+                self.start_due_services(time.monotonic())
+        elif action not in ("stop", "status"):
+            return {"ok": False, "error": f"unknown action '{action}'"}
+        return {"ok": True, "service": service.describe()}
+
+    def accept_environment(self, request):
+        signature = request.get("instance")
+        env = request.get("env")
+        if not isinstance(signature, str) or not signature or not isinstance(env, dict) or not all(valid_variable(key, value) for key, value in env.items()):
+            return {"ok": False, "error": "an environment report needs 'instance' and an 'env' of valid variables"}
+        self.reported_env.pop(signature, None)
+        self.reported_env[signature] = env
+        while len(self.reported_env) > 4:
+            del self.reported_env[next(iter(self.reported_env))]
+        log.info("Hyprland instance %s reported its environment (%d variables, DISPLAY %s)", signature, len(env), env.get("DISPLAY", "unset"))
+        # Services that already started without it start over with it.
+        if self.instance is not None and self.instance.signature == signature and self.fallback_signature == signature:
+            self.fallback_signature = None
+            for service in self.services.values():
+                if service.running:
+                    log.info("%s: restarting with the reported environment", service.spec.name)
+                    service.stop(self.config.stop_timeout)
+                    service.state = "waiting"
+                    service.next_start = 0.0
+        self.start_due_services(time.monotonic())
+        return {"ok": True}
+
+    def start_compositor(self):
+        env = self.base_env()
+        program = shutil.which(self.config.compositor[0], path=env.get("PATH")) or self.config.compositor[0]
+        compositor_log = open(self.state_dir / "hyprland.log", "ab", buffering=0)
+        try:
+            self.compositor = subprocess.Popen(self.config.compositor, env=env, stdin=subprocess.DEVNULL, stdout=compositor_log, stderr=subprocess.STDOUT, start_new_session=True)
+        finally:
+            compositor_log.close()
+        log.info("compositor started (pid %d): %s, from %s", self.compositor.pid, " ".join(self.config.compositor), program)
+
+    def track_instance(self, now):
+        if self.instance is not None and not process_alive(self.instance.pid):
+            log.warning("Hyprland instance %s is gone", self.instance.signature)
+            self.instance = None
+        if self.instance is not None or now < self.next_discovery:
+            return
+        self.next_discovery = now + 0.5
+        found = find_instance(self.config.hyprctl, self.compositor.pid, self.runtime_dir, self.base_env())
+        if found is None:
+            return
+        log.info("Hyprland instance %s is up on %s", found.signature, found.wayland_socket)
+        # start-hyprland starts Hyprland again after a crash, as a new instance;
+        # services still attached to the old one start over on the new one.
+        if self.last_signature is not None and found.signature != self.last_signature:
+            for service in self.services.values():
+                if service.running:
+                    log.info("%s: moving to the new instance", service.spec.name)
+                    service.stop(self.config.stop_timeout)
+                    service.state = "waiting"
+                    service.next_start = 0.0
+        self.instance = found
+        self.instance_seen = now
+        self.last_signature = found.signature
+        self.request_environment(found)
+
+    def request_environment(self, instance):
+        """Has Hyprland run `hyperde report-env`, so the report holds the
+        environment Hyprland gives its children whatever its config file
+        holds. A Lua config takes the request through `hyprctl eval`, a
+        hyprlang one through the exec dispatcher."""
+        command = f"{shlex.quote(str(pathlib.Path(__file__).resolve()))} report-env"
+        hyprctl = self.config.hyprctl + ["--instance", instance.signature]
+        reply = ""
+        for request in (["eval", f"hl.exec_cmd({lua_string(command)})"], ["dispatch", "exec", command]):
+            try:
+                result = subprocess.run(hyprctl + request, capture_output=True, text=True, timeout=5, check=False, env=self.base_env())
+            except (OSError, subprocess.SubprocessError) as error:
+                reply = str(error)
+                break
+            reply = result.stdout.strip() or result.stderr.strip() or f"hyprctl exited with status {result.returncode}"
+            if reply == "ok":
+                log.info("asked Hyprland instance %s to report its environment", instance.signature)
+                return
+            # eval answers this way only when Hyprland runs a hyprlang config.
+            if "lua config manager" not in reply:
+                break
+        log.warning("Hyprland did not take the request to report its environment: %s",
+                    " | ".join(line.strip() for line in reply.splitlines() if line.strip()))
+
+    def environment_ready(self, now):
+        """True once Hyprland reported its environment, or the wait for it ran out."""
+        signature = self.instance.signature
+        if signature in self.reported_env:
+            return True
+        if now - self.instance_seen < self.config.env_timeout:
+            return False
+        if self.fallback_signature != signature:
+            self.fallback_signature = signature
+            log.warning(
+                "Hyprland did not report its environment within %.0f s, so the services start without DISPLAY "
+                "and the config's hl.env values",
+                self.config.env_timeout,
+            )
+        return True
+
+    def start_due_services(self, now):
+        if self.instance is None or not self.environment_ready(now):
+            return
+        env = None
+        for service in self.services.values():
+            if service.wanted and not service.running and service.state == "waiting" and now >= service.next_start:
+                if env is None:
+                    env = self.service_env()
+                service.start(env)
+
+    def stop_everything(self):
+        for service in self.services.values():
+            service.wanted = False
+            service.stop(self.config.stop_timeout)
+        if self.compositor is not None and self.compositor.poll() is None:
+            log.info("stopping the compositor")
+            try:
+                os.killpg(self.compositor.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            try:
+                self.compositor.wait(10)
+            except subprocess.TimeoutExpired:
+                os.killpg(self.compositor.pid, signal.SIGKILL)
+                self.compositor.wait()
+
+    def on_signal(self, signum, frame):
+        self.quit_signal = signum
+
+    def run(self):
+        wake_read, wake_write = socket.socketpair()
+        wake_read.setblocking(False)
+        wake_write.setblocking(False)
+        signal.set_wakeup_fd(wake_write.fileno())
+        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(signum, self.on_signal)
+        self.selector.register(wake_read, selectors.EVENT_READ, "wake")
+        server = self.open_control_socket()
+        next_error_log = 0.0
+        try:
+            self.start_compositor()
+            while self.quit_signal is None:
+                for key, _ in self.selector.select(self.TICK):
+                    if key.data == "control":
+                        self.handle_client(server)
+                    else:
+                        try:
+                            wake_read.recv(512)
+                        except BlockingIOError:
+                            pass
+                if self.compositor.poll() is not None:
+                    log.info("compositor exited with status %d", self.compositor.returncode)
+                    break
+                now = time.monotonic()
+                # A bug in looking after the services must not end the
+                # desktop session; it is logged (at most every 10 s).
+                try:
+                    for service in self.services.values():
+                        service.reap(now)
+                    self.track_instance(now)
+                    self.start_due_services(now)
+                except Exception:
+                    if now >= next_error_log:
+                        log.exception("unexpected error; the session goes on")
+                        next_error_log = now + 10
+            if self.quit_signal is not None:
+                log.info("received signal %d, ending the session", self.quit_signal)
+        finally:
+            self.stop_everything()
+            self.selector.close()
+            server.close()
+            try:
+                self.socket_path.unlink()
+            except FileNotFoundError:
+                pass
+        status = self.compositor.returncode if self.compositor else 1
+        return status if status >= 0 else 128 - status
+
+
+def rotate_logs(state_dir, names):
+    for name in names:
+        current = state_dir / f"{name}.log"
+        if current.exists():
+            current.replace(state_dir / f"{name}.log.1")
+
+
+def run_session(args):
+    config = load_config(args.config)
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+    if not runtime:
+        raise ConfigError("XDG_RUNTIME_DIR is not set; HyperDE needs the login session's runtime directory")
+    state_dir = xdg_dir("XDG_STATE_HOME", ".local/state") / "hyperde"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    rotate_logs(state_dir, ["hyperde", "hyprland"] + [spec.name for spec in config.services])
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        handlers=[logging.FileHandler(state_dir / "hyperde.log"), logging.StreamHandler(sys.stderr)],
+    )
+    root = install_root()
+    log.info("HyperDE %s, components in %s, Hyprland config %s", VERSION, root, config.hyprland_config)
+    for name, version in components(root):
+        log.info("component %s %s", name, version)
+    if not (root / "hyprland" / "bin").is_dir():
+        log.warning("%s does not exist: HyperDE's own build is missing, so the session runs whatever PATH finds", root / "hyprland" / "bin")
+    try:
+        prepare_settings(root)
+        restore_hyprland_config(root, config.hyprland_config)
+    except OSError as error:
+        log.error("could not prepare the components' settings directories: %s", error)
+    # Hyprland given a --config file that is not there exits at once, and
+    # start-hyprland reports that as a clean exit.
+    if not config.hyprland_config.exists():
+        log.error("%s does not exist, and Hyprland cannot start without its config file; ending the session", config.hyprland_config)
+        return 1
+    return Session(config, pathlib.Path(runtime), state_dir).run()
+
+
+def send_request(path, request):
+    """One request to the session's control socket and its reply."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(30)
+        client.connect(path)
+        client.sendall(json.dumps(request).encode() + b"\n")
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    reply = json.loads(data or b"{}")
+    return reply if isinstance(reply, dict) else {}
+
+
+def run_ctl(args):
+    path = args.socket or os.environ.get("HYPERDE_SOCKET", "")
+    if not path:
+        print("hyperde: HYPERDE_SOCKET is not set; run this inside a HyperDE session or pass --socket", file=sys.stderr)
+        return 2
+    request = {"action": args.action or "status"}
+    if args.service:
+        request["service"] = args.service
+    try:
+        reply = send_request(path, request)
+    except (OSError, ValueError) as error:
+        print(f"hyperde: cannot reach the session at {path}: {error}", file=sys.stderr)
+        return 1
+    if not reply.get("ok"):
+        print(f"hyperde: {reply.get('error', 'request failed')}", file=sys.stderr)
+        return 1
+    for info in reply.get("services") or [reply.get("service", {})]:
+        extra = f" (pid {info['pid']})" if "pid" in info else ""
+        print(f"{info.get('name')}: {info.get('state')}{extra}")
+    return 0
+
+
+def run_report_env(args):
+    path = args.socket or os.environ.get("HYPERDE_SOCKET", "")
+    signature = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+    if not path or not signature:
+        print("hyperde: report-env runs from Hyprland in a HyperDE session (it needs HYPERDE_SOCKET and HYPRLAND_INSTANCE_SIGNATURE)", file=sys.stderr)
+        return 2
+    try:
+        reply = send_request(path, {"action": "environment", "instance": signature, "env": original_environment()})
+    except (OSError, ValueError) as error:
+        print(f"hyperde: cannot reach the session at {path}: {error}", file=sys.stderr)
+        return 1
+    if not reply.get("ok"):
+        print(f"hyperde: {reply.get('error', 'request failed')}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="hyperde",
+        description="Run a Hyprland session that starts and looks after its desktop shell.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--version", action="version", version=version_text())
+    parser.add_argument("--config", help="settings file (default: $XDG_CONFIG_HOME/hyperde/config.toml)")
+    commands = parser.add_subparsers(dest="command")
+    ctl = commands.add_parser("ctl", help="control a service of the running session")
+    ctl.add_argument("service", nargs="?", help="service name; without it, list all services")
+    ctl.add_argument("action", nargs="?", choices=["start", "stop", "restart", "toggle", "status"], help="what to do (default: status)")
+    ctl.add_argument("--socket", help="control socket (default: $HYPERDE_SOCKET)")
+    report = commands.add_parser("report-env", help="hand the session Hyprland's environment (Hyprland runs it when the session asks)")
+    report.add_argument("--socket", help="control socket (default: $HYPERDE_SOCKET)")
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "ctl":
+            return run_ctl(args)
+        if args.command == "report-env":
+            return run_report_env(args)
+        return run_session(args)
+    except ConfigError as error:
+        print(f"hyperde: {error}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

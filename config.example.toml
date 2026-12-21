@@ -1,0 +1,43 @@
+# HyperDE settings: copy to ~/.config/hyperde/config.toml (or wherever
+# $XDG_CONFIG_HOME points) and change what you need. Without the file HyperDE
+# runs Hyprland with ~/.config/hyperde/hyprland/hyprland.lua and starts
+# DankMaterialShell and the mpvbackground daemon (video screensaver and
+# wallpaper) from its own prefixes.
+
+# Hyprland's config file for the HyperDE session. It is passed to Hyprland
+# with --config and in $HYPRLAND_CONFIG, and DMS writes its dms/*.lua files
+# for Hyprland next to it.
+# hyprland_config = "~/.config/hyperde/hyprland/hyprland.lua"
+
+# How long the services wait for Hyprland's environment report (seconds).
+# HyperDE has Hyprland send it (`hyperde report-env`) as soon as Hyprland
+# answers on its IPC socket.
+# env_timeout = 10
+
+# How long a service gets to end after SIGTERM before it is killed (seconds).
+# stop_timeout = 5
+
+# Services, started once Hyprland answers on its IPC socket and reports its
+# environment, in this order. Commands are looked up in PATH, which starts
+# with HyperDE's prefixes. Listing any [[service]] replaces the default list,
+# so keep DMS and mpvbackground in it.
+#
+# A service that exits with a non-zero status is started again after
+# restart_delay seconds, unless it crashed more than max_restarts times within
+# restart_window seconds. A service that exits with status 0 stays stopped.
+
+[[service]]
+name = "dms"
+command = ["dms", "run"]
+# restart_delay = 2
+# max_restarts = 5
+# restart_window = 60
+
+[[service]]
+name = "mpvbackground"
+command = ["mpvbackground-daemon"]
+restart_delay = 1
+
+# [[service]]
+# name = "idle"
+# command = ["swayidle", "-w"]

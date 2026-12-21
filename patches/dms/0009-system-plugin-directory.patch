@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JOCKER3201 <58137709+JOCKER3201@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 12:45:04 +0100
+Subject: [PATCH] Let DMS_SYSTEM_PLUGIN_DIR move the system plugin directory
+
+The shell read system-wide plugins only from
+/etc/xdg/quickshell/dms-plugins. A non-empty DMS_SYSTEM_PLUGIN_DIR now names
+that directory instead, so a bundle that installs DMS into its own prefix
+can ship its plugins there without touching /etc. Plugins in the user's
+plugin directory still come first.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ quickshell/Services/PluginService.qml | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/quickshell/Services/PluginService.qml b/quickshell/Services/PluginService.qml
+index f113d87ae..9bc32208a 100644
+--- a/quickshell/Services/PluginService.qml
++++ b/quickshell/Services/PluginService.qml
+@@ -25,7 +25,9 @@ Singleton {
+     readonly property string pluginDirectory: Paths.strip(Paths.config) + "/plugins"
+ 
+     property bool pluginDirectoryExists: false
+-    property string systemPluginDirectory: "/etc/xdg/quickshell/dms-plugins"
++    // DMS_SYSTEM_PLUGIN_DIR moves the system plugin directory, for example
++    // into the prefix of a bundle that ships DMS together with its plugins.
++    property string systemPluginDirectory: Quickshell.env("DMS_SYSTEM_PLUGIN_DIR") || "/etc/xdg/quickshell/dms-plugins"
+     readonly property string previewApiBase: Site.api + "/previews/"
+ 
+     property var knownManifests: ({})

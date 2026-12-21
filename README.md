@@ -1,0 +1,264 @@
+# HyperDE
+
+HyperDE is a login session that ties Hyprland, DankMaterialShell (DMS) and
+mpvbackground (a video screensaver and video wallpaper) into one desktop, the
+way Proton ties Wine and its components into one tool. The display manager
+shows it as **HyperDE**.
+
+Like Proton, HyperDE pins its components as git submodules of their upstream
+repositories and builds them together under its own directory,
+`/usr/lib/hyperde`. HyperDE's changes to a component are patch files in this
+repository, so no component needs a fork. The system's own Hyprland and DMS
+packages are not touched, so the plain "Hyprland" session can keep using them
+for experiments, and updating them cannot break HyperDE.
+
+## Components
+
+| Submodule | What it is |
+|---|---|
+| `hyprland` | the compositor, with `hyprctl` and `start-hyprland` |
+| `hyprutils`, `hyprlang`, `hyprcursor`, `hyprgraphics`, `aquamarine`, `hyprwire` | the libraries Hyprland links against |
+| `dms` | DankMaterialShell (upstream `dux-shell`), with its Qt runtime (`dux-qt-runtime`) and QML library (`dux-qml-common`) as nested submodules |
+| `dms-plugins/*` | the DMS plugins: keyboardShortcuts, orbitBluetooth, and dankKDEConnect and quickCapture from two repositories that hold several plugins |
+| `mpvbackground` | the video screensaver and wallpaper daemon and its settings app |
+
+`make components` writes the exact versions; the release tarball carries that
+list, and `hyperde --version` shows it.
+
+## Patches
+
+`patches/<component>/*.patch` are applied in name order to a copy of the
+component's submodule before it is built (`patches/dux-qt-runtime` to the
+`dux-qt-runtime` directory of the patched DMS copy), so the submodules stay
+clean copies of the upstream repositories. A patch file is a plain unified
+diff relative to the component's top directory, usually with a description
+above it.
+
+mpvbackground takes no patches: it is HyperDE's own component, so changes
+to it go into its repository and the submodule moves to the commit that
+has them. Its build copies the submodule without applying anything.
+
+When a submodule moves to a newer upstream commit, `patches/refresh.sh` carries
+a series over: it applies the series in a separate worktree of the
+submodule's repository with git's three-way merge, stops at a conflict for
+you to resolve there, and writes the updated patches back. It records
+intermediate states as git tree objects, not commits.
+
+```sh
+patches/refresh.sh start dms      # apply patches/dms on the submodule's commit
+patches/refresh.sh continue dms   # after resolving a conflict and `git add`
+patches/refresh.sh export dms     # write the refreshed series back
+patches/refresh.sh abort dms      # remove the worktree
+```
+
+The worktree lives next to this repository (`../hyperde-<component>-patches`)
+unless a directory is given as the third argument.
+
+## The installed tree
+
+Every component has its own prefix under `/usr/lib/hyperde`, laid out like
+`/usr`:
+
+```
+/usr/lib/hyperde/
+  hyprland/        bin/Hyprland, hyprctl, start-hyprland; share/hypr, ...
+  hyprutils/ hyprlang/ hyprcursor/ hyprgraphics/ aquamarine/ hyprwire/   lib/
+  dms/             bin/dms; share/applications, share/icons
+  dms-plugins/     share/dms-plugins/<plugin id>
+  mpvbackground/  bin/mpvbackground, mpvbackground-daemon
+  hyperde/         bin/hyperde; share/hyperde/{components, config, config.example.toml}
+```
+
+Each prefix carries `share/licenses/` with the license texts of what it
+contains. Hyprland and its libraries find each other through their rpath,
+which lists the libraries' `lib` directories, so programs started from the
+session still use the system's libraries. Outside `/usr/lib/hyperde` there
+are only `/usr/bin/hyperde` (a link into HyperDE's prefix) and the session
+entry `/usr/share/wayland-sessions/hyperde.desktop`.
+
+## The session
+
+`hyperde` starts Hyprland through `start-hyprland` (Hyprland's crash watchdog)
+with the session's config file and waits until the compositor answers on its
+IPC socket and reports its environment. Then it starts the services, by
+default `dms run` and `mpvbackground-daemon`, and looks after them:
+
+- a service that crashes (non-zero exit) is started again after a short pause,
+  and given up on if it keeps crashing;
+- a service that exits cleanly (status 0) stays stopped;
+- when Hyprland restarts after a crash, the services follow the new instance;
+- when the session ends, the services stop first, then the compositor.
+
+The session puts the `bin` and `share` directories of the components'
+prefixes first in `PATH` and `XDG_DATA_DIRS` (HyperDE's own, Hyprland, DMS
+and mpvbackground first), and sets:
+
+| Variable | Value |
+|---|---|
+| `HYPRLAND_CONFIG` | the session's Hyprland config (also passed with `--config`) |
+| `DMS_CONFIG_DIR` | `~/.config/hyperde/dms` (DMS's settings; `patches/dms/0010`) |
+| `MPVBACKGROUND_CONFIG_DIR` | `~/.config/hyperde/mpvbackground` (read by mpvbackground itself) |
+| `DMS_SYSTEM_PLUGIN_DIR` | `/usr/lib/hyperde/dms-plugins/share/dms-plugins` (`patches/dms/0009`) |
+| `HYPERDE_ROOT` | `/usr/lib/hyperde` |
+| `HYPERDE_SOCKET` | the session's control socket |
+
+The bundled plugins are on from the start (`patches/dms/0011`): DMS loads
+every plugin from `DMS_SYSTEM_PLUGIN_DIR` until it is switched off in DMS's
+settings, which stores `"enabled": false` in `plugin_settings.json`. Plugins
+the user installs stay off until switched on, as in DMS itself.
+
+A plugin with the same id in the user's own plugin directory
+(`~/.config/hyperde/dms/plugins`) wins over the bundled one. A Hyprland plugin
+has to be built against HyperDE's own Hyprland (the same build), not the
+system's.
+
+### The environment report
+
+DMS starts the applications of its launcher and the XDG autostart entries
+itself, so they inherit its environment. That has to be Hyprland's: Hyprland
+sets `DISPLAY` and the config's `hl.env` values for the programs it starts.
+As soon as Hyprland answers on its IPC socket, HyperDE therefore has it run
+`hyperde report-env`, which hands HyperDE the environment Hyprland gives its
+children. The request goes through `hyprctl eval` (a Lua config) or, when
+Hyprland runs a hyprlang config, the `exec` dispatcher, so it works whatever
+the config file holds:
+
+```sh
+hyprctl --instance <signature> eval 'hl.exec_cmd("/usr/lib/hyperde/hyperde/bin/hyperde report-env")'
+```
+
+Hyprland sets `DISPLAY` while it sets up XWayland, before it handles its first
+IPC request, so the report always carries it. The services wait for the
+report up to `env_timeout` seconds; without it they start with the session's
+own environment (no `DISPLAY`, no `hl.env` values) and `hyperde.log` says so.
+A report that comes later restarts them.
+
+## The components' settings
+
+The components keep their settings in `~/.config/hyperde/<component>/`:
+`hyprland/` (Hyprland's config and the `dms/*.lua` files DMS writes for it),
+`dms/` (DMS's settings, plugins, themes, profiles) and `mpvbackground/`.
+
+A session that finds no `~/.config/hyperde` creates it from HyperDE's
+defaults (`config/<component>/skel/` in this repository). It puts the copy
+together next to it and moves it into place in one step, so a copy cut short
+never passes for the user's settings. Once `~/.config/hyperde` exists, HyperDE
+copies nothing into it but Hyprland's config file (`hyprland/hyprland.lua`)
+when that is missing, since Hyprland cannot start without it; to start over
+from all the defaults, move the directory away. A config file kept elsewhere
+(`hyprland_config` below) is left alone: when it is missing, the session ends
+at once with an error in `hyperde.log`. The settings other sessions keep
+(`~/.config/hypr`, `~/.config/dms`, ...) are never used.
+
+Every start only adds what the session needs and the directory lacks, without
+replacing anything: the components' directories, empty `dms/*.lua` files for
+Hyprland until DMS writes them, and the `hyperde-base` link (below). A new
+user's DMS starts from DMS's own defaults.
+
+### Hyprland's config
+
+HyperDE's base config comes with the package (`config/hyprland/base/` in this
+repository, installed to HyperDE's prefix), and the session links it into the
+settings directory as `hyperde-base/`, so the user's `hyprland.lua` loads it
+with `require` and DMS, which follows `require` when it reads the config,
+sees the same files. A new user's `hyprland.lua` (from
+`config/hyprland/skel/`) is:
+
+```lua
+require("hyperde-base.defaults")   -- HyperDE's look and keys
+
+-- your own settings: monitors and workspaces, programs to start, ...
+
+require("dms.colors")              -- DMS's files: their values win
+require("dms.cursor")
+require("dms.input")
+require("dms.layout")
+require("dms.outputs")
+require("dms.binds")
+require("dms.binds-user")
+require("dms.windowrules")
+require("hyperde-base.finish")     -- HyperDE's settings that follow DMS's files
+require("dms.animations")
+```
+
+Updating HyperDE updates `defaults` and `finish`; the user's own settings and
+DMS's files stay as they are.
+
+## HyperDE's own settings
+
+`~/.config/hyperde/config.toml` (optional, see `config.example.toml`):
+
+- `hyprland_config`: Hyprland's config file for this session, default
+  `~/.config/hyperde/hyprland/hyprland.lua`. It is passed with `--config` and
+  in `$HYPRLAND_CONFIG`.
+- `env_timeout`, `stop_timeout`: how long to wait for the environment report
+  and for a service to end.
+- `[[service]]` tables: `name`, `command` and the restart limits.
+
+Logs are in `~/.local/state/hyperde/`: `hyperde.log`, `hyprland.log` (what
+`start-hyprland` prints) and one log per service. The previous session's logs
+are kept as `*.log.1`.
+
+## Controlling the services
+
+Inside the session:
+
+```sh
+hyperde ctl                  # every service and its state
+hyperde ctl dms restart      # start, stop, restart, toggle or status
+```
+
+HyperDE's base config binds SUPER+B to `hyperde ctl dms toggle` and
+SUPER+SHIFT+B to `hyperde ctl dms restart`.
+
+## The plain Hyprland session
+
+The plain "Hyprland" session starts `start-hyprland` without arguments, so
+Hyprland looks at `$HYPRLAND_CONFIG` before `~/.config/hypr/hyprland.lua`, and
+the system's DMS keeps its settings in `~/.config/dms`. HyperDE uses neither
+of them, so the plain session can be changed freely.
+
+## Building
+
+```sh
+git submodule update --init --recursive
+make                     # every component into build/stage
+make check               # the launcher's tests
+make install DESTDIR=…   # the prefixes, the launcher link and the session entry
+make dist                # build/hyperde-<version>.tar.gz with all submodules
+```
+
+The build needs CMake, Ninja, pkg-config, Go, Cargo with Rust, GNU make,
+`patch`, Python 3.11 or newer and the development files the components ask
+for: Qt 6 (with its private headers and Shader Tools), Wayland and
+wayland-protocols, hyprwayland-scanner and hyprland-protocols, glaze, udis86,
+Mesa GBM, libdrm, libinput, libseat, libdisplay-info, hwdata, Pango and Cairo,
+image libraries (JPEG, PNG, WebP, JPEG XL, GIF, HEIF, librsvg, libzip),
+PipeWire, PAM, polkit, libmpv, GTK 4 and libadwaita. DMS needs `matugen` at
+run time; some plugins need their own programs (for example quickCapture uses
+gpu-screen-recorder, wf-recorder, ImageMagick and tesseract).
+
+DMS's own Go tests read `DMS_CONFIG_DIR` and `HYPRLAND_CONFIG` once
+`patches/dms/0010` is applied; the patch makes them unset both, but run them
+with a temporary `HOME` anyway, never inside a session with the variables set
+and the real directories at hand.
+
+## Tests
+
+```sh
+python3 -m unittest discover -s tests
+```
+
+The tests use stand-in programs for Hyprland, `hyprctl` and the services, and
+temporary directories in place of the settings directories.
+
+## License
+
+HyperDE is under the MIT license (`LICENSE`). A patch in
+`patches/<component>/` changes that component and is under the component's
+license, a copy of which lies next to it: the DMS patches under the MIT
+license (`patches/dms/LICENSE`), the dux-qt-runtime patch under the GNU LGPL
+3.0 (`patches/dux-qt-runtime/LICENSE`, with the GNU GPL 3.0 it extends in
+`LICENSE-GPL`). The components are submodules under their own licenses.
+
+Version 0.0.1.

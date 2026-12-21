@@ -1,0 +1,1544 @@
+Let DMS_CONFIG_DIR and HYPRLAND_CONFIG move DMS's config directories.
+
+HyperDE keeps the settings of its components in ~/.config/hyperde/<component>:
+it sets DMS_CONFIG_DIR to DMS's directory and HYPRLAND_CONFIG to its Hyprland
+config file. DMS then keeps its own settings in $DMS_CONFIG_DIR (default
+$XDG_CONFIG_HOME/dms), and reads hyprland.lua from and writes its dms/*.lua
+files to the directory of $HYPRLAND_CONFIG (default $XDG_CONFIG_HOME/hypr),
+where Hyprland resolves require(). The configs of other programs stay under
+$XDG_CONFIG_HOME.
+
+The tests of the packages that touch these directories unset both variables,
+so running them inside such a session cannot write to the real directories.
+
+diff --git a/core/cmd/dms/commands_backup.go b/core/cmd/dms/commands_backup.go
+index 90c4b30ee..a70e8606e 100644
+--- a/core/cmd/dms/commands_backup.go
++++ b/core/cmd/dms/commands_backup.go
+@@ -17,7 +17,7 @@ var backupCmd = &cobra.Command{
+ 
+ var backupCreateCmd = &cobra.Command{
+ 	Use:   "create",
+-	Short: "Create a tar.gz backup of ~/.config/dms (settings, plugins, themes)",
++	Short: "Create a tar.gz backup of the DMS config directory (settings, plugins, themes)",
+ 	Args:  cobra.NoArgs,
+ 	Run:   runBackupCreate,
+ }
+diff --git a/core/cmd/dms/commands_config.go b/core/cmd/dms/commands_config.go
+index c6fb52077..c518e0854 100644
+--- a/core/cmd/dms/commands_config.go
++++ b/core/cmd/dms/commands_config.go
+@@ -138,7 +138,7 @@ func runResolveInclude(cmd *cobra.Command, args []string) {
+ }
+ 
+ func checkHyprlandInclude(filename string) (IncludeResult, error) {
+-	configDir := filepath.Join(utils.XDGConfigHome(), "hypr")
++	configDir := utils.HyprlandConfigDir()
+ 
+ 	targetPath := filepath.Join(configDir, "dms", filename)
+ 	result := IncludeResult{}
+diff --git a/core/cmd/dms/commands_doctor.go b/core/cmd/dms/commands_doctor.go
+index 0365156e8..122a79f4a 100644
+--- a/core/cmd/dms/commands_doctor.go
++++ b/core/cmd/dms/commands_doctor.go
+@@ -1731,14 +1731,14 @@ func checkAdwGtk3() checkResult {
+ }
+ 
+ func checkConfigurationFiles() []checkResult {
+-	configDir, _ := os.UserConfigDir()
++	configDir := utils.DMSConfigDir()
+ 	cacheDir, _ := os.UserCacheDir()
+ 	dmsDir := "dms"
+ 
+ 	configFiles := []struct{ name, path string }{
+-		{"settings.json", filepath.Join(configDir, dmsDir, "settings.json")},
+-		{"clsettings.json", filepath.Join(configDir, dmsDir, "clsettings.json")},
+-		{"plugin_settings.json", filepath.Join(configDir, dmsDir, "plugin_settings.json")},
++		{"settings.json", filepath.Join(configDir, "settings.json")},
++		{"clsettings.json", filepath.Join(configDir, "clsettings.json")},
++		{"plugin_settings.json", filepath.Join(configDir, "plugin_settings.json")},
+ 		{"session.json", filepath.Join(utils.XDGStateHome(), dmsDir, "session.json")},
+ 		{"dms-colors.json", filepath.Join(cacheDir, dmsDir, "dms-colors.json")},
+ 	}
+@@ -2505,24 +2505,22 @@ func checkFonts() []checkResult {
+ 	monoFontFamily := defaultDoctorMonoFontFamily
+ 	displayFontFamily := defaultDoctorDisplayFamily
+ 
+-	if configDir, err := os.UserConfigDir(); err == nil {
+-		settingsPath := filepath.Join(configDir, "dms", "settings.json")
+-		if data, err := os.ReadFile(settingsPath); err == nil {
+-			var settings struct {
+-				FontFamily        string `json:"fontFamily"`
+-				MonoFontFamily    string `json:"monoFontFamily"`
+-				DisplayFontFamily string `json:"displayFontFamily"`
++	settingsPath := filepath.Join(utils.DMSConfigDir(), "settings.json")
++	if data, err := os.ReadFile(settingsPath); err == nil {
++		var settings struct {
++			FontFamily        string `json:"fontFamily"`
++			MonoFontFamily    string `json:"monoFontFamily"`
++			DisplayFontFamily string `json:"displayFontFamily"`
++		}
++		if err := json.Unmarshal(data, &settings); err == nil {
++			if settings.FontFamily != "" {
++				fontFamily = settings.FontFamily
+ 			}
+-			if err := json.Unmarshal(data, &settings); err == nil {
+-				if settings.FontFamily != "" {
+-					fontFamily = settings.FontFamily
+-				}
+-				if settings.MonoFontFamily != "" {
+-					monoFontFamily = settings.MonoFontFamily
+-				}
+-				if settings.DisplayFontFamily != "" {
+-					displayFontFamily = settings.DisplayFontFamily
+-				}
++			if settings.MonoFontFamily != "" {
++				monoFontFamily = settings.MonoFontFamily
++			}
++			if settings.DisplayFontFamily != "" {
++				displayFontFamily = settings.DisplayFontFamily
+ 			}
+ 		}
+ 	}
+diff --git a/core/cmd/dms/commands_setup.go b/core/cmd/dms/commands_setup.go
+index 01f4a26b1..8d2003ede 100644
+--- a/core/cmd/dms/commands_setup.go
++++ b/core/cmd/dms/commands_setup.go
+@@ -307,7 +307,7 @@ func runSetupDmsConfig(name string) error {
+ 	case "niri":
+ 		dmsDir = filepath.Join(utils.XDGConfigHome(), "niri", "dms")
+ 	case "hyprland":
+-		dmsDir = filepath.Join(utils.XDGConfigHome(), "hypr", "dms")
++		dmsDir = filepath.Join(utils.HyprlandConfigDir(), "dms")
+ 	case "mango", "mangowc":
+ 		dmsDir = filepath.Join(mangoconf.Dir(), "dms")
+ 	}
+diff --git a/core/cmd/dms/commands_windowrules.go b/core/cmd/dms/commands_windowrules.go
+index 4f87ff41b..62db4656f 100644
+--- a/core/cmd/dms/commands_windowrules.go
++++ b/core/cmd/dms/commands_windowrules.go
+@@ -184,7 +184,7 @@ func runWindowrulesList(cmd *cobra.Command, args []string) {
+ 		result.DMSStatus = parseResult.DMSStatus
+ 
+ 	case "hyprland":
+-		configDir := filepath.Join(utils.XDGConfigHome(), "hypr")
++		configDir := utils.HyprlandConfigDir()
+ 
+ 		parseResult, err := providers.ParseHyprlandWindowRules(configDir)
+ 		if err != nil {
+@@ -349,7 +349,7 @@ func getWindowRulesProvider(compositor string) windowrules.WritableProvider {
+ 		configDir := filepath.Join(utils.XDGConfigHome(), "niri")
+ 		return providers.NewNiriWritableProvider(configDir)
+ 	case "hyprland":
+-		configDir := filepath.Join(utils.XDGConfigHome(), "hypr")
++		configDir := utils.HyprlandConfigDir()
+ 		return providers.NewHyprlandWritableProvider(configDir)
+ 	case "mango", "mangowc":
+ 		configDir := mangoconf.Dir()
+diff --git a/core/cmd/dms/config_dirs_test.go b/core/cmd/dms/config_dirs_test.go
+new file mode 100644
+index 000000000..45ce0fb99
+--- /dev/null
++++ b/core/cmd/dms/config_dirs_test.go
+@@ -0,0 +1,19 @@
++package main
++
++import (
++	"os"
++	"testing"
++)
++
++// The tests point XDG_CONFIG_HOME and HOME at temporary directories and expect
++// DMS's and Hyprland's config dirs under them; DMS_CONFIG_DIR and HYPRLAND_CONFIG
++// (a session such as HyperDE sets both) would send their writes to the real ones.
++func unsetConfigDirOverrides() {
++	os.Unsetenv("DMS_CONFIG_DIR")
++	os.Unsetenv("HYPRLAND_CONFIG")
++}
++
++func TestMain(m *testing.M) {
++	unsetConfigDirOverrides()
++	os.Exit(m.Run())
++}
+diff --git a/core/cmd/dms/shell.go b/core/cmd/dms/shell.go
+index d2936e009..25d416360 100644
+--- a/core/cmd/dms/shell.go
++++ b/core/cmd/dms/shell.go
+@@ -18,6 +18,7 @@ import (
+ 	"github.com/duxlabs-dev/dux-shell/core/internal/log"
+ 	"github.com/duxlabs-dev/dux-shell/core/internal/qsipc"
+ 	"github.com/duxlabs-dev/dux-shell/core/internal/site"
++	"github.com/duxlabs-dev/dux-shell/core/internal/utils"
+ )
+ 
+ type ipcTargets map[string]map[string][]string
+@@ -295,21 +296,19 @@ func ensureFontCache() {
+ 
+ 	var fontsToCheck []string
+ 
+-	if configDir, err := os.UserConfigDir(); err == nil {
+-		settingsPath := filepath.Join(configDir, "dms", "settings.json")
+-		if data, err := os.ReadFile(settingsPath); err == nil {
+-			var settings struct {
+-				FontFamily        string `json:"fontFamily"`
+-				MonoFontFamily    string `json:"monoFontFamily"`
+-				DisplayFontFamily string `json:"displayFontFamily"`
+-			}
+-			if err := json.Unmarshal(data, &settings); err == nil {
+-				for _, family := range []string{settings.FontFamily, settings.MonoFontFamily, settings.DisplayFontFamily} {
+-					if family == "" || isBundledDefaultFont(family) {
+-						continue
+-					}
+-					fontsToCheck = append(fontsToCheck, family)
++	settingsPath := filepath.Join(utils.DMSConfigDir(), "settings.json")
++	if data, err := os.ReadFile(settingsPath); err == nil {
++		var settings struct {
++			FontFamily        string `json:"fontFamily"`
++			MonoFontFamily    string `json:"monoFontFamily"`
++			DisplayFontFamily string `json:"displayFontFamily"`
++		}
++		if err := json.Unmarshal(data, &settings); err == nil {
++			for _, family := range []string{settings.FontFamily, settings.MonoFontFamily, settings.DisplayFontFamily} {
++				if family == "" || isBundledDefaultFont(family) {
++					continue
+ 				}
++				fontsToCheck = append(fontsToCheck, family)
+ 			}
+ 		}
+ 	}
+diff --git a/core/cmd/dms/shellapp.go b/core/cmd/dms/shellapp.go
+index 6df2d5562..0f6207984 100644
+--- a/core/cmd/dms/shellapp.go
++++ b/core/cmd/dms/shellapp.go
+@@ -89,11 +89,7 @@ func preLaunch() {
+ }
+ 
+ func shellSettings() []byte {
+-	configDir, err := os.UserConfigDir()
+-	if err != nil {
+-		return nil
+-	}
+-	return mergedSettings(filepath.Join(configDir, "dms"))
++	return mergedSettings(utils.DMSConfigDir())
+ }
+ 
+ // Same order as SettingsData: settings.json, then config.d/*.json by name, later files win.
+diff --git a/core/internal/autostart/config_dirs_test.go b/core/internal/autostart/config_dirs_test.go
+new file mode 100644
+index 000000000..810b5e9b9
+--- /dev/null
++++ b/core/internal/autostart/config_dirs_test.go
+@@ -0,0 +1,11 @@
++package autostart
++
++import "os"
++
++// The tests point XDG_CONFIG_HOME and HOME at temporary directories and expect
++// DMS's and Hyprland's config dirs under them; DMS_CONFIG_DIR and HYPRLAND_CONFIG
++// (a session such as HyperDE sets both) would send their writes to the real ones.
++func unsetConfigDirOverrides() {
++	os.Unsetenv("DMS_CONFIG_DIR")
++	os.Unsetenv("HYPRLAND_CONFIG")
++}
+diff --git a/core/internal/autostart/status_test.go b/core/internal/autostart/status_test.go
+index 34f683809..5080329a8 100644
+--- a/core/internal/autostart/status_test.go
++++ b/core/internal/autostart/status_test.go
+@@ -17,6 +17,7 @@ func TestMain(m *testing.M) {
+ 	}
+ 	systemdBooted = func() bool { return true }
+ 	retryDelay = 0
++	unsetConfigDirOverrides()
+ 	os.Exit(m.Run())
+ }
+ 
+diff --git a/core/internal/backup/backup.go b/core/internal/backup/backup.go
+index 7c4208ae9..5da085354 100644
+--- a/core/internal/backup/backup.go
++++ b/core/internal/backup/backup.go
+@@ -10,16 +10,14 @@ import (
+ 	"slices"
+ 	"strings"
+ 	"time"
++
++	"github.com/duxlabs-dev/dux-shell/core/internal/utils"
+ )
+ 
+ const dirName = "dms"
+ 
+ func ConfigDir() (string, error) {
+-	configDir, err := os.UserConfigDir()
+-	if err != nil {
+-		return "", err
+-	}
+-	return filepath.Join(configDir, dirName), nil
++	return utils.DMSConfigDir(), nil
+ }
+ 
+ func DefaultArchiveName() string {
+diff --git a/core/internal/backup/config_dirs_test.go b/core/internal/backup/config_dirs_test.go
+new file mode 100644
+index 000000000..f1b65b8af
+--- /dev/null
++++ b/core/internal/backup/config_dirs_test.go
+@@ -0,0 +1,19 @@
++package backup
++
++import (
++	"os"
++	"testing"
++)
++
++// The tests point XDG_CONFIG_HOME and HOME at temporary directories and expect
++// DMS's and Hyprland's config dirs under them; DMS_CONFIG_DIR and HYPRLAND_CONFIG
++// (a session such as HyperDE sets both) would send their writes to the real ones.
++func unsetConfigDirOverrides() {
++	os.Unsetenv("DMS_CONFIG_DIR")
++	os.Unsetenv("HYPRLAND_CONFIG")
++}
++
++func TestMain(m *testing.M) {
++	unsetConfigDirOverrides()
++	os.Exit(m.Run())
++}
+diff --git a/core/internal/backup/snapshot.go b/core/internal/backup/snapshot.go
+index 43446be13..aa26d6e5f 100644
+--- a/core/internal/backup/snapshot.go
++++ b/core/internal/backup/snapshot.go
+@@ -9,21 +9,36 @@ import (
+ 	"slices"
+ 	"strings"
+ 	"time"
++
++	"github.com/duxlabs-dev/dux-shell/core/internal/utils"
+ )
+ 
+ const snapshotsKept = 3
+ 
+-// snapshotRoot is one piece of user state a snapshot carries, archived under prefix/entry.
++// snapshotRoot is one piece of user state a snapshot carries, archived as prefix/dms/entry. dir
++// is where that state's DMS directory lives on this machine, which need not be named dms.
+ type snapshotRoot struct {
+ 	prefix string
+-	parent func() (string, error)
++	dir    func() (string, error)
+ 	entry  string
+ }
+ 
+ var snapshotRoots = []snapshotRoot{
+-	{prefix: "config", parent: os.UserConfigDir, entry: dirName},
+-	{prefix: "state", parent: stateDir, entry: filepath.Join(dirName, "session.json")},
+-	{prefix: "cache", parent: os.UserCacheDir, entry: filepath.Join(dirName, "cache.json")},
++	{prefix: "config", dir: configDir},
++	{prefix: "state", dir: underDir(stateDir), entry: "session.json"},
++	{prefix: "cache", dir: underDir(os.UserCacheDir), entry: "cache.json"},
++}
++
++func configDir() (string, error) { return utils.DMSConfigDir(), nil }
++
++func underDir(parent func() (string, error)) func() (string, error) {
++	return func() (string, error) {
++		dir, err := parent()
++		if err != nil {
++			return "", err
++		}
++		return filepath.Join(dir, dirName), nil
++	}
+ }
+ 
+ func stateDir() (string, error) {
+@@ -56,15 +71,15 @@ func Snapshot(label string) (string, error) {
+ 	type source struct{ path, name string }
+ 	var sources []source
+ 	for _, root := range snapshotRoots {
+-		parent, err := root.parent()
++		dir, err := root.dir()
+ 		if err != nil {
+ 			return "", err
+ 		}
+-		path := filepath.Join(parent, root.entry)
++		path := filepath.Join(dir, root.entry)
+ 		if _, err := os.Stat(path); err != nil {
+ 			continue
+ 		}
+-		sources = append(sources, source{path, filepath.Join(root.prefix, root.entry)})
++		sources = append(sources, source{path, filepath.Join(root.prefix, dirName, root.entry)})
+ 	}
+ 	if len(sources) == 0 {
+ 		return "", nil
+@@ -129,11 +144,11 @@ func pruneSnapshots(label string) {
+ func RestoreSnapshot(archivePath string) error {
+ 	targets := make(map[string]string, len(snapshotRoots))
+ 	for _, root := range snapshotRoots {
+-		parent, err := root.parent()
++		dir, err := root.dir()
+ 		if err != nil {
+ 			return err
+ 		}
+-		targets[root.prefix] = parent
++		targets[root.prefix] = dir
+ 	}
+ 
+ 	targetFor := func(name string) (string, error) {
+@@ -141,11 +156,11 @@ func RestoreSnapshot(archivePath string) error {
+ 			return "", fmt.Errorf("unsafe path in snapshot: %s", name)
+ 		}
+ 		prefix, rest, _ := strings.Cut(filepath.ToSlash(name), "/")
+-		parent, ok := targets[prefix]
++		dir, ok := targets[prefix]
+ 		if !ok || (rest != dirName && !strings.HasPrefix(rest, dirName+"/")) {
+ 			return "", fmt.Errorf("not a DMS snapshot: unexpected entry %s", name)
+ 		}
+-		return filepath.Join(parent, rest), nil
++		return filepath.Join(dir, strings.TrimPrefix(rest, dirName)), nil
+ 	}
+ 
+ 	if err := walkArchive(archivePath, func(header *tar.Header, _ *tar.Reader) error {
+diff --git a/core/internal/config/config_dirs_test.go b/core/internal/config/config_dirs_test.go
+new file mode 100644
+index 000000000..c4b6e3f6e
+--- /dev/null
++++ b/core/internal/config/config_dirs_test.go
+@@ -0,0 +1,11 @@
++package config
++
++import "os"
++
++// The tests point XDG_CONFIG_HOME and HOME at temporary directories and expect
++// DMS's and Hyprland's config dirs under them; DMS_CONFIG_DIR and HYPRLAND_CONFIG
++// (a session such as HyperDE sets both) would send their writes to the real ones.
++func unsetConfigDirOverrides() {
++	os.Unsetenv("DMS_CONFIG_DIR")
++	os.Unsetenv("HYPRLAND_CONFIG")
++}
+diff --git a/core/internal/config/deployer_test.go b/core/internal/config/deployer_test.go
+index abc4670ea..dee5323a7 100644
+--- a/core/internal/config/deployer_test.go
++++ b/core/internal/config/deployer_test.go
+@@ -23,6 +23,7 @@ func TestMain(m *testing.M) {
+ 	}
+ 	// Hyprland paths follow XDG_CONFIG_HOME; tests pin HOME and must not write a real config.
+ 	os.Unsetenv("XDG_CONFIG_HOME")
++	unsetConfigDirOverrides()
+ 	os.Exit(m.Run())
+ }
+ 
+diff --git a/core/internal/config/hyprland_lua.go b/core/internal/config/hyprland_lua.go
+index 33eaced52..eb2521ff2 100644
+--- a/core/internal/config/hyprland_lua.go
++++ b/core/internal/config/hyprland_lua.go
+@@ -2,7 +2,6 @@ package config
+ 
+ import (
+ 	"fmt"
+-	"path/filepath"
+ 	"strconv"
+ 	"strings"
+ 
+@@ -35,5 +34,5 @@ func transformHyprlandLuaForNonSystemd(config, terminalCommand string) string {
+ }
+ 
+ func HyprlandConfigDir() string {
+-	return filepath.Join(utils.XDGConfigHome(), "hypr")
++	return utils.HyprlandConfigDir()
+ }
+diff --git a/core/internal/configprofile/configprofile.go b/core/internal/configprofile/configprofile.go
+index c81dabbe7..884473d6f 100644
+--- a/core/internal/configprofile/configprofile.go
++++ b/core/internal/configprofile/configprofile.go
+@@ -113,7 +113,7 @@ type Summary struct {
+ }
+ 
+ func Dir() string {
+-	return filepath.Join(utils.XDGConfigHome(), "dms", "profiles")
++	return filepath.Join(utils.DMSConfigDir(), "profiles")
+ }
+ 
+ func WallpaperDir() string {
+diff --git a/core/internal/iconfolders/config_dirs_test.go b/core/internal/iconfolders/config_dirs_test.go
+new file mode 100644
+index 000000000..7cb7b5cc1
+--- /dev/null
++++ b/core/internal/iconfolders/config_dirs_test.go
+@@ -0,0 +1,19 @@
++package iconfolders
++
++import (
++	"os"
++	"testing"
++)
++
++// The tests point XDG_CONFIG_HOME and HOME at temporary directories and expect
++// DMS's and Hyprland's config dirs under them; DMS_CONFIG_DIR and HYPRLAND_CONFIG
++// (a session such as HyperDE sets both) would send their writes to the real ones.
++func unsetConfigDirOverrides() {
++	os.Unsetenv("DMS_CONFIG_DIR")
++	os.Unsetenv("HYPRLAND_CONFIG")
++}
++
++func TestMain(m *testing.M) {
++	unsetConfigDirOverrides()
++	os.Exit(m.Run())
++}
+diff --git a/core/internal/iconfolders/recipes.go b/core/internal/iconfolders/recipes.go
+index ee0ec3e24..9751a46d1 100644
+--- a/core/internal/iconfolders/recipes.go
++++ b/core/internal/iconfolders/recipes.go
+@@ -17,6 +17,7 @@ import (
+ 
+ 	"github.com/duxlabs-dev/dux-shell/core/internal/lazyregexp"
+ 	"github.com/duxlabs-dev/dux-shell/core/internal/log"
++	"github.com/duxlabs-dev/dux-shell/core/internal/utils"
+ )
+ 
+ // recipe decides which of a pack's icons carry its folder color and how they take the ramp.
+@@ -214,16 +215,13 @@ func (o *Options) recipeFor(theme string) *recipe {
+ }
+ 
+ func defaultPluginDirs() ([]string, string) {
+-	config, err := os.UserConfigDir()
+-	if err != nil {
+-		return []string{systemPluginsDir}, ""
+-	}
+-	dirs := []string{filepath.Join(config, "dms", "plugins"), systemPluginsDir}
++	config := utils.DMSConfigDir()
++	dirs := []string{filepath.Join(config, "plugins"), systemPluginsDir}
+ 	// The shell's plugin service honors the same policy switch.
+ 	if os.Getenv("DMS_POLICY_DISABLE_USER_PLUGINS") == "1" {
+ 		dirs = dirs[1:]
+ 	}
+-	return dirs, filepath.Join(config, "dms", "plugin_settings.json")
++	return dirs, filepath.Join(config, "plugin_settings.json")
+ }
+ 
+ // pluginRecipes reads the iconFolders block of every enabled plugin on each call, so a switch in the shell needs no restart.
+diff --git a/core/internal/keybinds/config_dirs_test.go b/core/internal/keybinds/config_dirs_test.go
+new file mode 100644
+index 000000000..e988f907f
+--- /dev/null
++++ b/core/internal/keybinds/config_dirs_test.go
+@@ -0,0 +1,19 @@
++package keybinds
++
++import (
++	"os"
++	"testing"
++)
++
++// The tests point XDG_CONFIG_HOME and HOME at temporary directories and expect
++// DMS's and Hyprland's config dirs under them; DMS_CONFIG_DIR and HYPRLAND_CONFIG
++// (a session such as HyperDE sets both) would send their writes to the real ones.
++func unsetConfigDirOverrides() {
++	os.Unsetenv("DMS_CONFIG_DIR")
++	os.Unsetenv("HYPRLAND_CONFIG")
++}
++
++func TestMain(m *testing.M) {
++	unsetConfigDirOverrides()
++	os.Exit(m.Run())
++}
+diff --git a/core/internal/keybinds/discovery.go b/core/internal/keybinds/discovery.go
+index 59ed089de..de0489eaa 100644
+--- a/core/internal/keybinds/discovery.go
++++ b/core/internal/keybinds/discovery.go
+@@ -16,10 +16,7 @@ type DiscoveryConfig struct {
+ func DefaultDiscoveryConfig() *DiscoveryConfig {
+ 	var searchPaths []string
+ 
+-	configDir, err := os.UserConfigDir()
+-	if err == nil && configDir != "" {
+-		searchPaths = append(searchPaths, filepath.Join(configDir, "dms", "cheatsheets"))
+-	}
++	searchPaths = append(searchPaths, filepath.Join(utils.DMSConfigDir(), "cheatsheets"))
+ 
+ 	configDirs := os.Getenv("XDG_CONFIG_DIRS")
+ 	if configDirs != "" {
+diff --git a/core/internal/keybinds/providers/hyprland.go b/core/internal/keybinds/providers/hyprland.go
+index 5af60a6e4..1f17f00ec 100644
+--- a/core/internal/keybinds/providers/hyprland.go
++++ b/core/internal/keybinds/providers/hyprland.go
+@@ -32,11 +32,7 @@ func NewHyprlandProvider(configPath string) *HyprlandProvider {
+ }
+ 
+ func defaultHyprlandConfigDir() string {
+-	configDir, err := os.UserConfigDir()
+-	if err != nil {
+-		return ""
+-	}
+-	return filepath.Join(configDir, "hypr")
++	return utils.HyprlandConfigDir()
+ }
+ 
+ func (h *HyprlandProvider) Name() string {
+diff --git a/core/internal/matugen/config_dirs_test.go b/core/internal/matugen/config_dirs_test.go
+new file mode 100644
+index 000000000..8c45f2062
+--- /dev/null
++++ b/core/internal/matugen/config_dirs_test.go
+@@ -0,0 +1,19 @@
++package matugen
++
++import (
++	"os"
++	"testing"
++)
++
++// The tests point XDG_CONFIG_HOME and HOME at temporary directories and expect
++// DMS's and Hyprland's config dirs under them; DMS_CONFIG_DIR and HYPRLAND_CONFIG
++// (a session such as HyperDE sets both) would send their writes to the real ones.
++func unsetConfigDirOverrides() {
++	os.Unsetenv("DMS_CONFIG_DIR")
++	os.Unsetenv("HYPRLAND_CONFIG")
++}
++
++func TestMain(m *testing.M) {
++	unsetConfigDirOverrides()
++	os.Exit(m.Run())
++}
+diff --git a/core/internal/matugen/gecko.go b/core/internal/matugen/gecko.go
+index fad525662..6cc24cb94 100644
+--- a/core/internal/matugen/gecko.go
++++ b/core/internal/matugen/gecko.go
+@@ -267,7 +267,7 @@ func syncGeckoProfiles(opts *Options) {
+ 		if opts.ShouldSkipTemplate(tmpl) {
+ 			continue
+ 		}
+-		if data, err := os.ReadFile(filepath.Join(utils.XDGConfigHome(), "dms", name)); err == nil {
++		if data, err := os.ReadFile(filepath.Join(utils.DMSConfigDir(), name)); err == nil {
+ 			sources[tmpl] = data
+ 		}
+ 	}
+diff --git a/core/internal/matugen/matugen.go b/core/internal/matugen/matugen.go
+index 452bea350..9d417b509 100644
+--- a/core/internal/matugen/matugen.go
++++ b/core/internal/matugen/matugen.go
+@@ -1141,6 +1141,9 @@ output_path = '%s/themes/dankshell-light.json'
+ 
+ func substituteVars(content, shellDir string) string {
+ 	result := strings.ReplaceAll(content, "'SHELL_DIR/", "'"+shellDir+"/")
++	// Hyprland's and DMS's own config dirs can sit outside XDG_CONFIG_HOME; every other target stays under it.
++	result = strings.ReplaceAll(result, "'CONFIG_DIR/hypr/", "'"+utils.HyprlandConfigDir()+"/")
++	result = strings.ReplaceAll(result, "'CONFIG_DIR/dms/", "'"+utils.DMSConfigDir()+"/")
+ 	result = strings.ReplaceAll(result, "'CONFIG_DIR/", "'"+utils.XDGConfigHome()+"/")
+ 	result = strings.ReplaceAll(result, "'DATA_DIR/", "'"+utils.XDGDataHome()+"/")
+ 	result = strings.ReplaceAll(result, "'CACHE_DIR/", "'"+utils.XDGCacheHome()+"/")
+diff --git a/core/internal/pam/pam.go b/core/internal/pam/pam.go
+index a7ea3911a..53c505f41 100644
+--- a/core/internal/pam/pam.go
++++ b/core/internal/pam/pam.go
+@@ -70,6 +70,7 @@ type AuthSettings struct {
+ }
+ 
+ type SyncAuthOptions struct {
++	// HomeDir, when set, reads settings from <HomeDir>/.config/dms instead of the DMS config directory.
+ 	HomeDir string
+ }
+ 
+@@ -156,8 +157,9 @@ func IsNixOS() bool {
+ 	return err == nil
+ }
+ 
+-func ReadAuthSettings(homeDir string) (AuthSettings, error) {
+-	settingsPath := filepath.Join(homeDir, ".config", "dms", "settings.json")
++// ReadAuthSettings reads settings.json from the DMS config directory configDir.
++func ReadAuthSettings(configDir string) (AuthSettings, error) {
++	settingsPath := filepath.Join(configDir, "settings.json")
+ 	data, err := os.ReadFile(settingsPath)
+ 	if err != nil {
+ 		if os.IsNotExist(err) {
+@@ -181,16 +183,12 @@ func SyncAuthConfig(logFunc func(string), sudoPassword string, options SyncAuthO
+ }
+ 
+ func syncAuthConfigWithDeps(logFunc func(string), sudoPassword string, options SyncAuthOptions, deps syncDeps) error {
+-	homeDir := strings.TrimSpace(options.HomeDir)
+-	if homeDir == "" {
+-		var err error
+-		homeDir, err = os.UserHomeDir()
+-		if err != nil {
+-			return fmt.Errorf("failed to get user home directory: %w", err)
+-		}
++	configDir := utils.DMSConfigDir()
++	if homeDir := strings.TrimSpace(options.HomeDir); homeDir != "" {
++		configDir = filepath.Join(homeDir, ".config", "dms")
+ 	}
+ 
+-	settings, err := ReadAuthSettings(homeDir)
++	settings, err := ReadAuthSettings(configDir)
+ 	if err != nil {
+ 		return err
+ 	}
+diff --git a/core/internal/plugins/config_dirs_test.go b/core/internal/plugins/config_dirs_test.go
+new file mode 100644
+index 000000000..7571ea51d
+--- /dev/null
++++ b/core/internal/plugins/config_dirs_test.go
+@@ -0,0 +1,19 @@
++package plugins
++
++import (
++	"os"
++	"testing"
++)
++
++// The tests point XDG_CONFIG_HOME and HOME at temporary directories and expect
++// DMS's and Hyprland's config dirs under them; DMS_CONFIG_DIR and HYPRLAND_CONFIG
++// (a session such as HyperDE sets both) would send their writes to the real ones.
++func unsetConfigDirOverrides() {
++	os.Unsetenv("DMS_CONFIG_DIR")
++	os.Unsetenv("HYPRLAND_CONFIG")
++}
++
++func TestMain(m *testing.M) {
++	unsetConfigDirOverrides()
++	os.Exit(m.Run())
++}
+diff --git a/core/internal/plugins/manager.go b/core/internal/plugins/manager.go
+index 9f80b6213..e53024361 100644
+--- a/core/internal/plugins/manager.go
++++ b/core/internal/plugins/manager.go
+@@ -57,8 +57,8 @@ func NewManagerWithFs(fs afero.Fs) (*Manager, error) {
+ 	gitClient := &realGitClient{}
+ 	m := &Manager{
+ 		fs:         fs,
+-		pluginsDir: pluginsDirIn(filepath.Join(configDir, "dms")),
+-		lockPath:   filepath.Join(configDir, "dms", "plugins.lock.json"),
++		pluginsDir: pluginsDirIn(utils.DMSConfigDir()),
++		lockPath:   filepath.Join(utils.DMSConfigDir(), "plugins.lock.json"),
+ 		systemDir:  systemPluginsDir,
+ 		gitClient:  gitClient,
+ 	}
+diff --git a/core/internal/registries/config_dirs_test.go b/core/internal/registries/config_dirs_test.go
+new file mode 100644
+index 000000000..273799767
+--- /dev/null
++++ b/core/internal/registries/config_dirs_test.go
+@@ -0,0 +1,19 @@
++package registries
++
++import (
++	"os"
++	"testing"
++)
++
++// The tests point XDG_CONFIG_HOME and HOME at temporary directories and expect
++// DMS's and Hyprland's config dirs under them; DMS_CONFIG_DIR and HYPRLAND_CONFIG
++// (a session such as HyperDE sets both) would send their writes to the real ones.
++func unsetConfigDirOverrides() {
++	os.Unsetenv("DMS_CONFIG_DIR")
++	os.Unsetenv("HYPRLAND_CONFIG")
++}
++
++func TestMain(m *testing.M) {
++	unsetConfigDirOverrides()
++	os.Exit(m.Run())
++}
+diff --git a/core/internal/registries/registries.go b/core/internal/registries/registries.go
+index 4b219b772..75972e7e5 100644
+--- a/core/internal/registries/registries.go
++++ b/core/internal/registries/registries.go
+@@ -3,7 +3,6 @@ package registries
+ import (
+ 	"encoding/json"
+ 	"fmt"
+-	"os"
+ 	"path/filepath"
+ 	"strings"
+ 
+@@ -38,11 +37,7 @@ func CacheDir() string {
+ }
+ 
+ func configPath() (string, error) {
+-	configDir, err := os.UserConfigDir()
+-	if err != nil {
+-		return "", fmt.Errorf("failed to get user config dir: %w", err)
+-	}
+-	return filepath.Join(configDir, "dms", "registries.json"), nil
++	return filepath.Join(utils.DMSConfigDir(), "registries.json"), nil
+ }
+ 
+ // Load returns the official registry followed by any user-configured extras.
+diff --git a/core/internal/screenshot/config_dirs_test.go b/core/internal/screenshot/config_dirs_test.go
+new file mode 100644
+index 000000000..f3f375e54
+--- /dev/null
++++ b/core/internal/screenshot/config_dirs_test.go
+@@ -0,0 +1,19 @@
++package screenshot
++
++import (
++	"os"
++	"testing"
++)
++
++// The tests point XDG_CONFIG_HOME and HOME at temporary directories and expect
++// DMS's and Hyprland's config dirs under them; DMS_CONFIG_DIR and HYPRLAND_CONFIG
++// (a session such as HyperDE sets both) would send their writes to the real ones.
++func unsetConfigDirOverrides() {
++	os.Unsetenv("DMS_CONFIG_DIR")
++	os.Unsetenv("HYPRLAND_CONFIG")
++}
++
++func TestMain(m *testing.M) {
++	unsetConfigDirOverrides()
++	os.Exit(m.Run())
++}
+diff --git a/core/internal/server/clipboard/config_dirs_test.go b/core/internal/server/clipboard/config_dirs_test.go
+new file mode 100644
+index 000000000..6fa9a0fa3
+--- /dev/null
++++ b/core/internal/server/clipboard/config_dirs_test.go
+@@ -0,0 +1,19 @@
++package clipboard
++
++import (
++	"os"
++	"testing"
++)
++
++// The tests point XDG_CONFIG_HOME and HOME at temporary directories and expect
++// DMS's and Hyprland's config dirs under them; DMS_CONFIG_DIR and HYPRLAND_CONFIG
++// (a session such as HyperDE sets both) would send their writes to the real ones.
++func unsetConfigDirOverrides() {
++	os.Unsetenv("DMS_CONFIG_DIR")
++	os.Unsetenv("HYPRLAND_CONFIG")
++}
++
++func TestMain(m *testing.M) {
++	unsetConfigDirOverrides()
++	os.Exit(m.Run())
++}
+diff --git a/core/internal/server/clipboard/types.go b/core/internal/server/clipboard/types.go
+index 71ac91148..74b62e752 100644
+--- a/core/internal/server/clipboard/types.go
++++ b/core/internal/server/clipboard/types.go
+@@ -14,6 +14,7 @@ import (
+ 	wlclient "github.com/duxlabs-dev/dux-go/wayland/client"
+ 	"github.com/duxlabs-dev/dux-shell/core/internal/server/pubsub"
+ 	"github.com/duxlabs-dev/dux-shell/core/internal/server/wlcontext"
++	"github.com/duxlabs-dev/dux-shell/core/internal/utils"
+ )
+ 
+ const largeEntryBytes = 1 << 20
+@@ -38,11 +39,7 @@ func DefaultConfig() Config {
+ }
+ 
+ func getConfigPath() (string, error) {
+-	configDir, err := os.UserConfigDir()
+-	if err != nil {
+-		return "", err
+-	}
+-	return filepath.Join(configDir, "dms", "clsettings.json"), nil
++	return filepath.Join(utils.DMSConfigDir(), "clsettings.json"), nil
+ }
+ 
+ func LoadConfig() Config {
+diff --git a/core/internal/server/config_dirs_test.go b/core/internal/server/config_dirs_test.go
+new file mode 100644
+index 000000000..2f1f0aaf6
+--- /dev/null
++++ b/core/internal/server/config_dirs_test.go
+@@ -0,0 +1,19 @@
++package server
++
++import (
++	"os"
++	"testing"
++)
++
++// The tests point XDG_CONFIG_HOME and HOME at temporary directories and expect
++// DMS's and Hyprland's config dirs under them; DMS_CONFIG_DIR and HYPRLAND_CONFIG
++// (a session such as HyperDE sets both) would send their writes to the real ones.
++func unsetConfigDirOverrides() {
++	os.Unsetenv("DMS_CONFIG_DIR")
++	os.Unsetenv("HYPRLAND_CONFIG")
++}
++
++func TestMain(m *testing.M) {
++	unsetConfigDirOverrides()
++	os.Exit(m.Run())
++}
+diff --git a/core/internal/server/firewall/config_dirs_test.go b/core/internal/server/firewall/config_dirs_test.go
+new file mode 100644
+index 000000000..11cc42b5f
+--- /dev/null
++++ b/core/internal/server/firewall/config_dirs_test.go
+@@ -0,0 +1,19 @@
++package firewall
++
++import (
++	"os"
++	"testing"
++)
++
++// The tests point XDG_CONFIG_HOME and HOME at temporary directories and expect
++// DMS's and Hyprland's config dirs under them; DMS_CONFIG_DIR and HYPRLAND_CONFIG
++// (a session such as HyperDE sets both) would send their writes to the real ones.
++func unsetConfigDirOverrides() {
++	os.Unsetenv("DMS_CONFIG_DIR")
++	os.Unsetenv("HYPRLAND_CONFIG")
++}
++
++func TestMain(m *testing.M) {
++	unsetConfigDirOverrides()
++	os.Exit(m.Run())
++}
+diff --git a/core/internal/server/globalshortcuts/store.go b/core/internal/server/globalshortcuts/store.go
+index e514dee2c..fc0bafc7d 100644
+--- a/core/internal/server/globalshortcuts/store.go
++++ b/core/internal/server/globalshortcuts/store.go
+@@ -15,8 +15,8 @@ type storeFile struct {
+ }
+ 
+ func storePath() (string, error) {
+-	dir, err := utils.App().ConfigDir()
+-	if err != nil {
++	dir := utils.DMSConfigDir()
++	if err := os.MkdirAll(dir, 0o755); err != nil {
+ 		return "", err
+ 	}
+ 	return filepath.Join(dir, "global-shortcuts.json"), nil
+diff --git a/core/internal/server/wayland/config_dirs_test.go b/core/internal/server/wayland/config_dirs_test.go
+new file mode 100644
+index 000000000..7f90915ab
+--- /dev/null
++++ b/core/internal/server/wayland/config_dirs_test.go
+@@ -0,0 +1,19 @@
++package wayland
++
++import (
++	"os"
++	"testing"
++)
++
++// The tests point XDG_CONFIG_HOME and HOME at temporary directories and expect
++// DMS's and Hyprland's config dirs under them; DMS_CONFIG_DIR and HYPRLAND_CONFIG
++// (a session such as HyperDE sets both) would send their writes to the real ones.
++func unsetConfigDirOverrides() {
++	os.Unsetenv("DMS_CONFIG_DIR")
++	os.Unsetenv("HYPRLAND_CONFIG")
++}
++
++func TestMain(m *testing.M) {
++	unsetConfigDirOverrides()
++	os.Exit(m.Run())
++}
+diff --git a/core/internal/server/wayland/iccconfig.go b/core/internal/server/wayland/iccconfig.go
+index bd92a065d..2114e6fa6 100644
+--- a/core/internal/server/wayland/iccconfig.go
++++ b/core/internal/server/wayland/iccconfig.go
+@@ -22,7 +22,7 @@ type iccConfig struct {
+ }
+ 
+ func dmsConfigDir() string {
+-	return filepath.Join(utils.XDGConfigHome(), "dms")
++	return utils.DMSConfigDir()
+ }
+ 
+ func iccConfigPath() string {
+@@ -175,7 +175,7 @@ func legacyICCDir() string {
+ 	compositorDir := "niri"
+ 	switch screenshot.DetectCompositor() {
+ 	case screenshot.CompositorHyprland:
+-		compositorDir = "hypr"
++		return filepath.Join(utils.HyprlandConfigDir(), "dms")
+ 	case screenshot.CompositorMango:
+ 		compositorDir = "mango"
+ 	}
+diff --git a/core/internal/themes/config_dirs_test.go b/core/internal/themes/config_dirs_test.go
+new file mode 100644
+index 000000000..ed55ddf36
+--- /dev/null
++++ b/core/internal/themes/config_dirs_test.go
+@@ -0,0 +1,19 @@
++package themes
++
++import (
++	"os"
++	"testing"
++)
++
++// The tests point XDG_CONFIG_HOME and HOME at temporary directories and expect
++// DMS's and Hyprland's config dirs under them; DMS_CONFIG_DIR and HYPRLAND_CONFIG
++// (a session such as HyperDE sets both) would send their writes to the real ones.
++func unsetConfigDirOverrides() {
++	os.Unsetenv("DMS_CONFIG_DIR")
++	os.Unsetenv("HYPRLAND_CONFIG")
++}
++
++func TestMain(m *testing.M) {
++	unsetConfigDirOverrides()
++	os.Exit(m.Run())
++}
+diff --git a/core/internal/themes/manager.go b/core/internal/themes/manager.go
+index ff397f22f..3b331c459 100644
+--- a/core/internal/themes/manager.go
++++ b/core/internal/themes/manager.go
+@@ -3,10 +3,8 @@ package themes
+ import (
+ 	"encoding/json"
+ 	"fmt"
+-	"os"
+ 	"path/filepath"
+ 
+-	"github.com/duxlabs-dev/dux-shell/core/internal/log"
+ 	"github.com/duxlabs-dev/dux-shell/core/internal/utils"
+ 	"github.com/duxlabs-dev/dux-shell/core/internal/version"
+ 	"github.com/spf13/afero"
+@@ -30,12 +28,7 @@ func NewManagerWithFs(fs afero.Fs) (*Manager, error) {
+ }
+ 
+ func getThemesDir() string {
+-	configDir, err := os.UserConfigDir()
+-	if err != nil {
+-		log.Error("failed to get user config dir", "err", err)
+-		return ""
+-	}
+-	return filepath.Join(configDir, "dms", "themes")
++	return filepath.Join(utils.DMSConfigDir(), "themes")
+ }
+ 
+ func (m *Manager) IsInstalled(theme Theme) (bool, error) {
+diff --git a/core/internal/tui/config_dirs_test.go b/core/internal/tui/config_dirs_test.go
+new file mode 100644
+index 000000000..05d9793ec
+--- /dev/null
++++ b/core/internal/tui/config_dirs_test.go
+@@ -0,0 +1,19 @@
++package tui
++
++import (
++	"os"
++	"testing"
++)
++
++// The tests point XDG_CONFIG_HOME and HOME at temporary directories and expect
++// DMS's and Hyprland's config dirs under them; DMS_CONFIG_DIR and HYPRLAND_CONFIG
++// (a session such as HyperDE sets both) would send their writes to the real ones.
++func unsetConfigDirOverrides() {
++	os.Unsetenv("DMS_CONFIG_DIR")
++	os.Unsetenv("HYPRLAND_CONFIG")
++}
++
++func TestMain(m *testing.M) {
++	unsetConfigDirOverrides()
++	os.Exit(m.Run())
++}
+diff --git a/core/internal/utils/config_dirs_test.go b/core/internal/utils/config_dirs_test.go
+new file mode 100644
+index 000000000..746072953
+--- /dev/null
++++ b/core/internal/utils/config_dirs_test.go
+@@ -0,0 +1,43 @@
++package utils
++
++import (
++	"os"
++	"testing"
++)
++
++// The tests point XDG_CONFIG_HOME and HOME at temporary directories and expect
++// DMS's and Hyprland's config dirs under them; DMS_CONFIG_DIR and HYPRLAND_CONFIG
++// (a session such as HyperDE sets both) would send their writes to the real ones.
++func unsetConfigDirOverrides() {
++	os.Unsetenv("DMS_CONFIG_DIR")
++	os.Unsetenv("HYPRLAND_CONFIG")
++}
++
++func TestMain(m *testing.M) {
++	unsetConfigDirOverrides()
++	os.Exit(m.Run())
++}
++
++func TestDMSConfigDirFollowsTheEnvironment(t *testing.T) {
++	t.Setenv("XDG_CONFIG_HOME", "/x")
++	t.Setenv(DMSConfigDirEnv, "")
++	if got := DMSConfigDir(); got != "/x/dms" {
++		t.Fatalf("without %s: got %q, want /x/dms", DMSConfigDirEnv, got)
++	}
++	t.Setenv(DMSConfigDirEnv, "/s/dms")
++	if got := DMSConfigDir(); got != "/s/dms" {
++		t.Fatalf("with %s: got %q, want /s/dms", DMSConfigDirEnv, got)
++	}
++}
++
++func TestHyprlandConfigDirFollowsTheMainConfigFile(t *testing.T) {
++	t.Setenv("XDG_CONFIG_HOME", "/x")
++	t.Setenv(HyprlandConfigEnv, "")
++	if got := HyprlandConfigDir(); got != "/x/hypr" {
++		t.Fatalf("without %s: got %q, want /x/hypr", HyprlandConfigEnv, got)
++	}
++	t.Setenv(HyprlandConfigEnv, "/s/hyprland/hyprland.lua")
++	if got := HyprlandConfigDir(); got != "/s/hyprland" {
++		t.Fatalf("with %s: got %q, want /s/hyprland", HyprlandConfigEnv, got)
++	}
++}
+diff --git a/core/internal/utils/dirs.go b/core/internal/utils/dirs.go
+index 5c82dcd0a..669d969f7 100644
+--- a/core/internal/utils/dirs.go
++++ b/core/internal/utils/dirs.go
+@@ -26,7 +26,12 @@ func MigrateLegacyDirs() []error {
+ 	defer lock.Release()
+ 
+ 	var errs []error
+-	for _, base := range []string{XDGConfigHome(), XDGStateHome(), XDGCacheHome(), XDGDataHome()} {
++	bases := []string{XDGStateHome(), XDGCacheHome(), XDGDataHome()}
++	// A relocated config dir has no legacy counterpart to move, and must not leave a dms dir behind.
++	if os.Getenv(DMSConfigDirEnv) == "" {
++		bases = append([]string{XDGConfigHome()}, bases...)
++	}
++	for _, base := range bases {
+ 		if err := migrateLegacyDir(filepath.Join(base, legacyDirName), filepath.Join(base, AppDirName)); err != nil {
+ 			errs = append(errs, err)
+ 		}
+diff --git a/core/internal/utils/paths.go b/core/internal/utils/paths.go
+index b385c0768..74d17e089 100644
+--- a/core/internal/utils/paths.go
++++ b/core/internal/utils/paths.go
+@@ -24,6 +24,31 @@ func XDGCacheHome() string { return paths.XDGCacheHome() }
+ 
+ func XDGConfigHome() string { return paths.XDGConfigHome() }
+ 
++// DMSConfigDirEnv names the variable that moves DMS's own configuration directory.
++const DMSConfigDirEnv = "DMS_CONFIG_DIR"
++
++// HyprlandConfigEnv is Hyprland's own variable pointing at its main config file.
++const HyprlandConfigEnv = "HYPRLAND_CONFIG"
++
++// DMSConfigDir is DMS's own configuration directory: $DMS_CONFIG_DIR when set and
++// non-empty, else $XDG_CONFIG_HOME/dms.
++func DMSConfigDir() string {
++	if dir := os.Getenv(DMSConfigDirEnv); dir != "" {
++		return dir
++	}
++	return filepath.Join(XDGConfigHome(), AppDirName)
++}
++
++// HyprlandConfigDir is the directory DMS reads hyprland.lua from and writes its dms/ files into:
++// the parent of $HYPRLAND_CONFIG (Hyprland resolves require() relative to its main config file)
++// when set and non-empty, else $XDG_CONFIG_HOME/hypr.
++func HyprlandConfigDir() string {
++	if file := os.Getenv(HyprlandConfigEnv); file != "" {
++		return filepath.Dir(file)
++	}
++	return filepath.Join(XDGConfigHome(), "hypr")
++}
++
+ func ExpandPath(path string) (string, error) { return paths.ExpandPath(path) }
+ 
+ func ResolveParent(path string) string {
+diff --git a/core/internal/version/config_dirs_test.go b/core/internal/version/config_dirs_test.go
+new file mode 100644
+index 000000000..0ff6dd521
+--- /dev/null
++++ b/core/internal/version/config_dirs_test.go
+@@ -0,0 +1,19 @@
++package version
++
++import (
++	"os"
++	"testing"
++)
++
++// The tests point XDG_CONFIG_HOME and HOME at temporary directories and expect
++// DMS's and Hyprland's config dirs under them; DMS_CONFIG_DIR and HYPRLAND_CONFIG
++// (a session such as HyperDE sets both) would send their writes to the real ones.
++func unsetConfigDirOverrides() {
++	os.Unsetenv("DMS_CONFIG_DIR")
++	os.Unsetenv("HYPRLAND_CONFIG")
++}
++
++func TestMain(m *testing.M) {
++	unsetConfigDirOverrides()
++	os.Exit(m.Run())
++}
+diff --git a/quickshell/Common/ConfigIncludeResolve.js b/quickshell/Common/ConfigIncludeResolve.js
+index 9a1a19ed2..6dd1e3840 100644
+--- a/quickshell/Common/ConfigIncludeResolve.js
++++ b/quickshell/Common/ConfigIncludeResolve.js
+@@ -215,11 +215,12 @@ function includeSpec(kind, compositor, configName) {
+     };
+ }
+ 
+-function includePaths(kind, compositor, configDir, configName) {
++// compositorDir, when set, is the compositor's config directory itself and replaces <configDir>/<name>.
++function includePaths(kind, compositor, configDir, configName, compositorDir) {
+     const spec = includeSpec(kind, compositor, configName);
+     if (!spec)
+         return null;
+-    const dir = configDir + "/" + compositorDirs[compositor];
++    const dir = compositorDir || configDir + "/" + compositorDirs[compositor];
+     return {
+         configFile: dir + "/" + spec.configName,
+         fragmentFiles: spec.fragmentNames.map(name => dir + "/dms/" + name),
+@@ -227,8 +228,8 @@ function includePaths(kind, compositor, configDir, configName) {
+     };
+ }
+ 
+-function repairScriptFor(kind, compositor, configDir, backupFile, configName, dmsBin) {
+-    const paths = includePaths(kind, compositor, configDir, configName);
++function repairScriptFor(kind, compositor, configDir, backupFile, configName, dmsBin, compositorDir) {
++    const paths = includePaths(kind, compositor, configDir, configName, compositorDir);
+     if (!paths)
+         return "";
+     return buildRepairScript({
+@@ -240,8 +241,8 @@ function repairScriptFor(kind, compositor, configDir, backupFile, configName, dm
+     });
+ }
+ 
+-function disableScriptFor(kind, compositor, configDir, backupFile, configName) {
+-    const paths = includePaths(kind, compositor, configDir, configName);
++function disableScriptFor(kind, compositor, configDir, backupFile, configName, compositorDir) {
++    const paths = includePaths(kind, compositor, configDir, configName, compositorDir);
+     if (!paths)
+         return "";
+     const file = shQuote(paths.configFile);
+@@ -255,8 +256,8 @@ function disableScriptFor(kind, compositor, configDir, backupFile, configName) {
+ }
+ 
+ // Exits 0 when the config still holds an include Stop managing commented out.
+-function optedOutScriptFor(kind, compositor, configDir, configName) {
+-    const paths = includePaths(kind, compositor, configDir, configName);
++function optedOutScriptFor(kind, compositor, configDir, configName, compositorDir) {
++    const paths = includePaths(kind, compositor, configDir, configName, compositorDir);
+     if (!paths)
+         return "false";
+     const pattern = paths.includes.map(include => "(" + include.linePattern + ")").join("|");
+diff --git a/quickshell/Common/Paths.qml b/quickshell/Common/Paths.qml
+index 9745aad55..d51b9c192 100644
+--- a/quickshell/Common/Paths.qml
++++ b/quickshell/Common/Paths.qml
+@@ -19,7 +19,19 @@ Singleton {
+     readonly property url data: `${StandardPaths.standardLocations(StandardPaths.GenericDataLocation)[0]}/dms`
+     readonly property url state: `${StandardPaths.standardLocations(StandardPaths.GenericStateLocation)[0]}/dms`
+     readonly property url cache: `${StandardPaths.standardLocations(StandardPaths.GenericCacheLocation)[0]}/dms`
+-    readonly property url config: `${StandardPaths.standardLocations(StandardPaths.GenericConfigLocation)[0]}/dms`
++
++    // DMS's own config directory as a plain path: $DMS_CONFIG_DIR when set, else <config home>/dms.
++    readonly property string dmsConfigDir: Quickshell.env("DMS_CONFIG_DIR") || `${strip(StandardPaths.standardLocations(StandardPaths.GenericConfigLocation)[0])}/dms`
++    // Hyprland's config directory as a plain path: the parent of $HYPRLAND_CONFIG (its main config file)
++    // when set, else <config home>/hypr. Hyprland resolves require("dms.x") relative to that directory.
++    readonly property string hyprlandConfigDir: {
++        const mainConfig = Quickshell.env("HYPRLAND_CONFIG");
++        if (!mainConfig)
++            return `${strip(StandardPaths.standardLocations(StandardPaths.GenericConfigLocation)[0])}/hypr`;
++        const slash = mainConfig.lastIndexOf("/");
++        return slash > 0 ? mainConfig.substring(0, slash) : (slash === 0 ? "/" : ".");
++    }
++    readonly property url config: toFileUrl(dmsConfigDir)
+ 
+     readonly property url imagecache: `${cache}/imagecache`
+ 
+diff --git a/quickshell/Common/SettingsData.qml b/quickshell/Common/SettingsData.qml
+index 19e2773ba..d54ec63cb 100644
+--- a/quickshell/Common/SettingsData.qml
++++ b/quickshell/Common/SettingsData.qml
+@@ -76,7 +76,7 @@ Singleton {
+     readonly property string _configDir: Paths.strip(_configUrl)
+     readonly property string _iconThemeBackup: _configDir + "/gtk-3.0/icon-theme.dms-backup"
+     readonly property string _stateDir: Paths.strip(StandardPaths.writableLocation(StandardPaths.GenericCacheLocation)) + "/dms"
+-    readonly property string pluginSettingsPath: _configDir + "/dms/plugin_settings.json"
++    readonly property string pluginSettingsPath: Paths.dmsConfigDir + "/plugin_settings.json"
+     readonly property bool qtengineActive: Quickshell.env("QT_QPA_PLATFORMTHEME") === "qtengine" || Quickshell.env("QT_QPA_PLATFORMTHEME_QT6") === "qtengine"
+ 
+     property bool _loading: false
+@@ -2243,7 +2243,7 @@ Singleton {
+ 
+         const oldVersion = obj?.configVersion ?? settingsConfigVersion;
+         if (oldVersion > settingsConfigVersion) {
+-            newerSettingsBackup.path = `${_configDir}/dms/settings.v${oldVersion}.json`;
++            newerSettingsBackup.path = `${Paths.dmsConfigDir}/settings.v${oldVersion}.json`;
+             newerSettingsBackup.setText(JSON.stringify(obj, null, 2));
+         }
+         _pendingRefreshModesMigration = null;
+@@ -4555,7 +4555,7 @@ Singleton {
+     SettingsFile {
+         id: defaultSettingsFile
+ 
+-        filePath: StandardPaths.writableLocation(StandardPaths.ConfigLocation) + "/dms/settings.json"
++        filePath: Paths.toFileUrl(Paths.dmsConfigDir) + "/settings.json"
+ 
+         Component.onCompleted: {
+             _registerSettingsFile(defaultSettingsFile);
+@@ -4610,7 +4610,7 @@ Singleton {
+         sourceComponent: FolderListModel {
+             id: settingsFolderModel
+ 
+-            property url dir: StandardPaths.writableLocation(StandardPaths.ConfigLocation) + "/dms/config.d"
++            property url dir: Paths.toFileUrl(Paths.dmsConfigDir) + "/config.d"
+ 
+             folder: dir
+             showDirs: false
+diff --git a/quickshell/Modules/Settings/DisplayConfig/DisplayConfigState.qml b/quickshell/Modules/Settings/DisplayConfig/DisplayConfigState.qml
+index 90b0eb91c..75ba27f03 100644
+--- a/quickshell/Modules/Settings/DisplayConfig/DisplayConfigState.qml
++++ b/quickshell/Modules/Settings/DisplayConfig/DisplayConfigState.qml
+@@ -81,7 +81,7 @@ Singleton {
+     FileView {
+         id: monitorsFile
+ 
+-        path: Paths.strip(Paths.config) + "/monitors.json"
++        path: Paths.dmsConfigDir + "/monitors.json"
+         blockLoading: true
+         blockWrites: true
+         atomicWrites: true
+@@ -149,7 +149,7 @@ Singleton {
+         const configDir = Paths.strip(StandardPaths.writableLocation(StandardPaths.ConfigLocation));
+         const compositorDirs = {
+             "niri": configDir + "/niri/dms/profiles",
+-            "hyprland": configDir + "/hypr/dms/profiles",
++            "hyprland": Paths.hyprlandConfigDir + "/dms/profiles",
+             "dwl": configDir + "/mango/dms/profiles",
+             "mango": configDir + "/mango/dms/profiles"
+         };
+@@ -989,7 +989,7 @@ Singleton {
+ 
+     function outputsConfigFile() {
+         const configDir = Paths.strip(StandardPaths.writableLocation(StandardPaths.ConfigLocation));
+-        const paths = ConfigIncludeResolve.includePaths("outputs", CompositorService.compositor, configDir);
++        const paths = ConfigIncludeResolve.includePaths("outputs", CompositorService.compositor, configDir, "", CompositorService.isHyprland ? Paths.hyprlandConfigDir : "");
+         return paths ? paths.fragmentFiles[0] : "";
+     }
+ 
+diff --git a/quickshell/Modules/Settings/ThemeBrowser.qml b/quickshell/Modules/Settings/ThemeBrowser.qml
+index ba02f8aba..64ea6ea10 100644
+--- a/quickshell/Modules/Settings/ThemeBrowser.qml
++++ b/quickshell/Modules/Settings/ThemeBrowser.qml
+@@ -173,7 +173,7 @@ RegistryBrowserWindow {
+             var theme = installedThemes[i];
+             if (theme.id === themeId) {
+                 var sourceDir = theme.sourceDir || theme.id;
+-                var themePath = Quickshell.env("HOME") + "/.config/dms/themes/" + sourceDir + "/theme.json";
++                var themePath = Paths.dmsConfigDir + "/themes/" + sourceDir + "/theme.json";
+                 SettingsData.set("customThemeFile", themePath);
+                 Theme.switchThemeCategory("registry", "custom");
+                 Theme.switchTheme("custom", true, true);
+diff --git a/quickshell/Modules/Settings/ThemeColorsTab.qml b/quickshell/Modules/Settings/ThemeColorsTab.qml
+index 3950b1665..9ee31cab7 100644
+--- a/quickshell/Modules/Settings/ThemeColorsTab.qml
++++ b/quickshell/Modules/Settings/ThemeColorsTab.qml
+@@ -179,7 +179,7 @@ Item {
+     }
+ 
+     function registryThemeDir(theme) {
+-        return Quickshell.env("HOME") + "/.config/dms/themes/" + (theme.sourceDir || theme.id);
++        return Paths.dmsConfigDir + "/themes/" + (theme.sourceDir || theme.id);
+     }
+     Component.onCompleted: {
+         if (DMSService.dmsAvailable)
+diff --git a/quickshell/Modules/Settings/Widgets/ConfigInclude.qml b/quickshell/Modules/Settings/Widgets/ConfigInclude.qml
+index fe4048a0f..99cd6438c 100644
+--- a/quickshell/Modules/Settings/Widgets/ConfigInclude.qml
++++ b/quickshell/Modules/Settings/Widgets/ConfigInclude.qml
+@@ -71,19 +71,21 @@ QtObject {
+         const mango = CompositorService.compositor === "mango";
+         return {
+             "dir": mango ? MangoService.configDir : configDir(),
+-            "configName": mango ? MangoService.configName : ""
++            "configName": mango ? MangoService.configName : "",
++            // Hyprland's directory can sit outside the config dir; the resolver takes it as given.
++            "compositorDir": CompositorService.isHyprland ? Paths.hyprlandConfigDir : ""
+         };
+     }
+ 
+     function disable() {
+         if (readOnly || disabling)
+             return;
+-        const { dir, configName } = configPaths();
+-        const paths = ConfigIncludeResolve.includePaths(includeKind, CompositorService.compositor, dir, configName);
++        const { dir, configName, compositorDir } = configPaths();
++        const paths = ConfigIncludeResolve.includePaths(includeKind, CompositorService.compositor, dir, configName, compositorDir);
+         if (!paths)
+             return;
+         const unixTime = Math.floor(Date.now() / 1000);
+-        const script = ConfigIncludeResolve.disableScriptFor(includeKind, CompositorService.compositor, dir, paths.configFile + ".backup" + unixTime, configName);
++        const script = ConfigIncludeResolve.disableScriptFor(includeKind, CompositorService.compositor, dir, paths.configFile + ".backup" + unixTime, configName, compositorDir);
+         disabling = true;
+         Proc.runCommand("disable-" + procTag, ["sh", "-c", script], () => {
+             if (CompositorService.isHyprland)
+@@ -105,12 +107,12 @@ QtObject {
+             return;
+         }
+         const compositor = CompositorService.compositor;
+-        const { dir, configName } = configPaths();
+-        const paths = ConfigIncludeResolve.includePaths(includeKind, compositor, dir, configName);
++        const { dir, configName, compositorDir } = configPaths();
++        const paths = ConfigIncludeResolve.includePaths(includeKind, compositor, dir, configName, compositorDir);
+         if (!paths)
+             return;
+         const unixTime = Math.floor(Date.now() / 1000);
+-        const script = ConfigIncludeResolve.repairScriptFor(includeKind, compositor, dir, paths.configFile + ".backup" + unixTime, configName, Proc.dmsBin);
++        const script = ConfigIncludeResolve.repairScriptFor(includeKind, compositor, dir, paths.configFile + ".backup" + unixTime, configName, Proc.dmsBin, compositorDir);
+         fixing = true;
+         Proc.runCommand("fix-" + procTag, ["sh", "-c", script], (output, exitCode) => {
+             fixing = false;
+diff --git a/quickshell/Services/ChangelogService.qml b/quickshell/Services/ChangelogService.qml
+index ce237f2d8..9e231fee4 100644
+--- a/quickshell/Services/ChangelogService.qml
++++ b/quickshell/Services/ChangelogService.qml
+@@ -1,7 +1,6 @@
+ pragma Singleton
+ pragma ComponentBehavior: Bound
+ 
+-import QtCore
+ import QtQuick
+ import Quickshell
+ import Quickshell.Io
+@@ -21,7 +20,7 @@ Singleton {
+     }
+     readonly property bool changelogEnabled: true
+     // A dotfile in the config dir, not session.json: the Nix home module can make session.json read-only
+-    readonly property string markerPath: currentVersion !== "" ? Paths.strip(StandardPaths.writableLocation(StandardPaths.ConfigLocation)) + "/dms/.changelog-" + currentVersion : ""
++    readonly property string markerPath: currentVersion !== "" ? Paths.dmsConfigDir + "/.changelog-" + currentVersion : ""
+     property bool markerChecked: false
+     property bool markerSeen: false
+     readonly property bool ready: FirstLaunchService.checkComplete && markerChecked
+diff --git a/quickshell/Services/ConfigProfileService.qml b/quickshell/Services/ConfigProfileService.qml
+index 3a561ecf4..59b263566 100644
+--- a/quickshell/Services/ConfigProfileService.qml
++++ b/quickshell/Services/ConfigProfileService.qml
+@@ -14,7 +14,7 @@ Singleton {
+     id: root
+     readonly property var log: Log.scoped("ConfigProfileService")
+ 
+-    readonly property string profilesDir: Paths.strip(Paths.config) + "/profiles"
++    readonly property string profilesDir: Paths.dmsConfigDir + "/profiles"
+     readonly property string _snapshotFile: Paths.strip(Paths.cache) + "/config-profile-snapshot.json"
+ 
+     property var profiles: []
+diff --git a/quickshell/Services/FirstLaunchService.qml b/quickshell/Services/FirstLaunchService.qml
+index 8d310667d..d061ac93b 100644
+--- a/quickshell/Services/FirstLaunchService.qml
++++ b/quickshell/Services/FirstLaunchService.qml
+@@ -1,7 +1,6 @@
+ pragma Singleton
+ pragma ComponentBehavior: Bound
+ 
+-import QtCore
+ import QtQuick
+ import Quickshell
+ import Quickshell.Io
+@@ -12,7 +11,7 @@ Singleton {
+     id: root
+     readonly property var log: Log.scoped("FirstLaunchService")
+ 
+-    readonly property string configDir: Paths.strip(StandardPaths.writableLocation(StandardPaths.ConfigLocation)) + "/dms"
++    readonly property string configDir: Paths.dmsConfigDir
+     readonly property string settingsPath: configDir + "/settings.json"
+     readonly property string firstLaunchMarkerPath: configDir + "/.firstlaunch"
+ 
+diff --git a/quickshell/Services/GreeterService.qml b/quickshell/Services/GreeterService.qml
+index cdef8d16a..8f5905a09 100644
+--- a/quickshell/Services/GreeterService.qml
++++ b/quickshell/Services/GreeterService.qml
+@@ -94,12 +94,12 @@ Singleton {
+ grep -qs dms-greeter /etc/greetd/config.toml && echo config
+ [ "$(systemctl is-enabled greetd 2>/dev/null)" = enabled ] && echo enabled
+ id -nG | tr ' ' '\n' | grep -qxE 'greeter|greetd|_greeter' && echo group
+-own=$(readlink -f "$HOME/.config/dms/settings.json")
++own=$(readlink -f "$1/settings.json")
+ for f in "/var/cache/dms-greeter/users/$USER/settings.json" /var/cache/dms-greeter/settings.json; do
+     [ -L "$f" ] && [ "$(readlink -f "$f")" = "$own" ] && echo live && break
+ done
+ [ -f "/var/cache/dms-greeter/users/$USER/settings.json" ] && echo slot
+-exit 0`]
++exit 0`, "sh", Paths.dmsConfigDir]
+         running: false
+ 
+         stdout: StdioCollector {
+diff --git a/quickshell/Services/HyprlandService.qml b/quickshell/Services/HyprlandService.qml
+index 6c51243cf..68878ed7f 100644
+--- a/quickshell/Services/HyprlandService.qml
++++ b/quickshell/Services/HyprlandService.qml
+@@ -1,7 +1,6 @@
+ pragma Singleton
+ pragma ComponentBehavior: Bound
+ 
+-import QtCore
+ import QtQuick
+ import Quickshell
+ import Quickshell.Hyprland
+@@ -16,8 +15,8 @@ Singleton {
+     id: root
+     readonly property var log: Log.scoped("HyprlandService")
+ 
+-    readonly property string configDir: Paths.strip(StandardPaths.writableLocation(StandardPaths.ConfigLocation))
+-    readonly property string hyprDmsDir: configDir + "/hypr/dms"
++    readonly property string hyprConfigDir: Paths.hyprlandConfigDir
++    readonly property string hyprDmsDir: hyprConfigDir + "/dms"
+     // Paths and content go in as $1..$3, never into the script text, so nothing in them can run.
+     readonly property string writeFileScript: 'mkdir -p "$1" && printf \'%s\' "$3" > "$2"'
+     // Exit 3 when the content is unchanged.
+@@ -213,7 +212,7 @@ Singleton {
+         }
+ 
+         luaConfigStatusLoading = true;
+-        Proc.runCommand("hypr-lua-config-status", ["test", "-f", configDir + "/hypr/hyprland.lua"], (output, exitCode) => {
++        Proc.runCommand("hypr-lua-config-status", ["test", "-f", hyprConfigDir + "/hyprland.lua"], (output, exitCode) => {
+             luaConfigDetected = exitCode === 0;
+             luaConfigStatusReady = true;
+             luaConfigStatusLoading = false;
+@@ -500,8 +499,7 @@ Singleton {
+         if (_layoutXrayLoading)
+             return;
+         _layoutXrayLoading = true;
+-        const configDir = Paths.strip(StandardPaths.writableLocation(StandardPaths.ConfigLocation));
+-        Proc.runCommand("hypr-read-layout-xray", ["cat", configDir + "/hypr/dms/layout.lua"], (output, exitCode) => {
++        Proc.runCommand("hypr-read-layout-xray", ["cat", layoutPath], (output, exitCode) => {
+             _layoutXrayLoading = false;
+             if (!_layoutXrayLoaded) {
+                 const content = exitCode === 0 ? output : "";
+diff --git a/quickshell/Services/KeybindsService.qml b/quickshell/Services/KeybindsService.qml
+index ffd7fffa0..bc9045709 100644
+--- a/quickshell/Services/KeybindsService.qml
++++ b/quickshell/Services/KeybindsService.qml
+@@ -79,7 +79,7 @@ Singleton {
+         case "niri":
+             return configDir + "/niri";
+         case "hyprland":
+-            return configDir + "/hypr";
++            return Paths.hyprlandConfigDir;
+         case "mangowc":
+             return MangoService.configDir + "/mango";
+         default:
+@@ -88,7 +88,9 @@ Singleton {
+     }
+     readonly property string includeCompositor: currentProvider === "mangowc" ? "mango" : currentProvider
+     readonly property bool includeMango: includeCompositor === "mango"
+-    readonly property var includePaths: ConfigIncludeResolve.includePaths("binds", includeCompositor, includeMango ? MangoService.configDir : configDir, includeMango ? MangoService.configName : "")
++    // Hyprland's directory can sit outside the config dir; the resolver takes it as given.
++    readonly property string includeCompositorDir: includeCompositor === "hyprland" ? Paths.hyprlandConfigDir : ""
++    readonly property var includePaths: ConfigIncludeResolve.includePaths("binds", includeCompositor, includeMango ? MangoService.configDir : configDir, includeMango ? MangoService.configName : "", includeCompositorDir)
+     readonly property string dmsBindsPath: includePaths?.fragmentFiles[0] ?? ""
+     readonly property string mainConfigPath: includePaths?.configFile ?? ""
+     readonly property bool readOnly: currentProvider === "hyprland" && CompositorService.isHyprland && !HyprlandService.luaConfigActive
+@@ -321,7 +323,7 @@ Singleton {
+         }
+         const timestamp = Math.floor(Date.now() / 1000);
+         const backupPath = `${mainConfigPath}.dmsbackup${timestamp}`;
+-        const script = ConfigIncludeResolve.repairScriptFor("binds", includeCompositor, includeMango ? MangoService.configDir : configDir, backupPath, includeMango ? MangoService.configName : "", Proc.dmsBin);
++        const script = ConfigIncludeResolve.repairScriptFor("binds", includeCompositor, includeMango ? MangoService.configDir : configDir, backupPath, includeMango ? MangoService.configName : "", Proc.dmsBin, includeCompositorDir);
+         if (!script)
+             return;
+         fixing = true;
+@@ -661,7 +663,7 @@ Singleton {
+             return;
+         _hyprlandLegacyWarnShown = true;
+         // A commented-out include means the user stopped managing binds, so there is nothing to nag about
+-        Proc.runCommand("keybinds-opted-out", ["sh", "-c", ConfigIncludeResolve.optedOutScriptFor("binds", "hyprland", configDir)], (output, exitCode) => {
++        Proc.runCommand("keybinds-opted-out", ["sh", "-c", ConfigIncludeResolve.optedOutScriptFor("binds", "hyprland", configDir, "", Paths.hyprlandConfigDir)], (output, exitCode) => {
+             if (exitCode !== 0)
+                 ToastService.showWarning(I18n.tr("Hyprland config include missing"), I18n.tr("DMS Settings writes Lua keybinds. Add the DMS include so edits apply."), "dms setup", "hyprland-migration");
+         });
+diff --git a/quickshell/Services/PluginService.qml b/quickshell/Services/PluginService.qml
+index 9bc32208a..4afc1f5a7 100644
+--- a/quickshell/Services/PluginService.qml
++++ b/quickshell/Services/PluginService.qml
+@@ -22,7 +22,7 @@ Singleton {
+     property var pluginDashComponents: ({})
+     property var pluginDashCardComponents: ({})
+     property var availablePluginsList: []
+-    readonly property string pluginDirectory: Paths.strip(Paths.config) + "/plugins"
++    readonly property string pluginDirectory: Paths.dmsConfigDir + "/plugins"
+ 
+     property bool pluginDirectoryExists: false
+     // DMS_SYSTEM_PLUGIN_DIR moves the system plugin directory, for example

@@ -1,0 +1,52 @@
+[submodule "hyprland"]
+	path = hyprland
+	url = https://github.com/hyprwm/Hyprland
+	shallow = true
+[submodule "hyprutils"]
+	path = hyprutils
+	url = https://github.com/hyprwm/hyprutils
+	shallow = true
+[submodule "hyprlang"]
+	path = hyprlang
+	url = https://github.com/hyprwm/hyprlang
+	shallow = true
+[submodule "hyprcursor"]
+	path = hyprcursor
+	url = https://github.com/hyprwm/hyprcursor
+	shallow = true
+[submodule "hyprgraphics"]
+	path = hyprgraphics
+	url = https://github.com/hyprwm/hyprgraphics
+	shallow = true
+[submodule "aquamarine"]
+	path = aquamarine
+	url = https://github.com/hyprwm/aquamarine
+	shallow = true
+[submodule "hyprwire"]
+	path = hyprwire
+	url = https://github.com/hyprwm/hyprwire
+	shallow = true
+[submodule "dms"]
+	path = dms
+	url = https://github.com/duxlabs-dev/dux-shell
+	shallow = true
+[submodule "dms-plugins/avengemedia"]
+	path = dms-plugins/avengemedia
+	url = https://github.com/AvengeMedia/dms-plugins
+	shallow = true
+[submodule "dms-plugins/orbitBluetooth"]
+	path = dms-plugins/orbitBluetooth
+	url = https://github.com/lung595/orbitBluetooth
+	shallow = true
+[submodule "dms-plugins/hthienloc"]
+	path = dms-plugins/hthienloc
+	url = https://github.com/hthienloc/dms-plugins
+	shallow = true
+[submodule "dms-plugins/keyboardShortcuts"]
+	path = dms-plugins/keyboardShortcuts
+	url = ../dms-keyboard-shortcuts
+	branch = master
+[submodule "mpvbackground"]
+	path = mpvbackground
+	url = ../mpvbackground
+	branch = master

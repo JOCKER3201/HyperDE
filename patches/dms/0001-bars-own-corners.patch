@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JOCKER3201 <58137709+JOCKER3201@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:39:38 +0100
+Subject: [PATCH] Let horizontal bars keep the screen corners next to a side
+ taskbar dock
+
+Upstream a left or right dock in taskbar mode spans the full screen height
+and top and bottom bars start after it. With this change the bars span the
+full width and the dock starts below a top bar and ends above a bottom bar,
+as in GNOME/Ubuntu. The connected frame still paints the dock chrome from
+the screen edge, so the dock joins the bars with the same rounded fillet.
+
+Also centre the dock body inside its mouse area without applying the
+insets a second time, which shifted it by half their difference.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ quickshell/Modules/DBar/DBarBody.qml |  6 ++++--
+ quickshell/Modules/Dock/DockBody.qml | 19 ++++++++++++++-----
+ 2 files changed, 18 insertions(+), 7 deletions(-)
+
+diff --git a/quickshell/Modules/DBar/DBarBody.qml b/quickshell/Modules/DBar/DBarBody.qml
+index 118ae65fc..d5b94658f 100644
+--- a/quickshell/Modules/DBar/DBarBody.qml
++++ b/quickshell/Modules/DBar/DBarBody.qml
+@@ -890,8 +890,10 @@ Item {
+     readonly property bool hasAdjacentLeftBar: !isVertical && ShellLayout.adjacentBar(screen, "left", barConfig) !== null
+     readonly property bool hasAdjacentRightBar: !isVertical && ShellLayout.adjacentBar(screen, "right", barConfig) !== null
+ 
+-    readonly property real taskbarStartInset: SettingsData.taskbarInsetForEdge(screen, isVertical ? "top" : "left")
+-    readonly property real taskbarEndInset: SettingsData.taskbarInsetForEdge(screen, isVertical ? "bottom" : "right")
++    // Horizontal bars span the full width: a left or right taskbar dock starts
++    // below or above them instead (see DockBody.primaryStartInset).
++    readonly property real taskbarStartInset: isVertical ? SettingsData.taskbarInsetForEdge(screen, "top") : 0
++    readonly property real taskbarEndInset: isVertical ? SettingsData.taskbarInsetForEdge(screen, "bottom") : 0
+ 
+     readonly property real barSurfaceThickness: Theme.px(effectiveBarThickness + surfaceSpacing + ((renderBarConfig?.gothCornersEnabled ?? false) && !hasMaximizedToplevel && spansEdge ? _wingR : 0), _dpr) + _shadowBuffer
+     readonly property bool islandSheetOut: islandHost?.sheetOut ?? false
+diff --git a/quickshell/Modules/Dock/DockBody.qml b/quickshell/Modules/Dock/DockBody.qml
+index 5feeb4ee5..970be387d 100644
+--- a/quickshell/Modules/Dock/DockBody.qml
++++ b/quickshell/Modules/Dock/DockBody.qml
+@@ -151,16 +151,23 @@ FocusScope {
+     property var contextMenu
+     property var trashContextMenu
+ 
++    // A side taskbar starts below a top bar and ends above a bottom bar, so
++    // horizontal bars keep the screen corners (the bars no longer inset for it).
+     readonly property real primaryStartInset: {
+         if (isVertical && config.mode === "taskbar")
+-            return 0;
++            return ShellLayout.dockAdjacentThickness(screen, "top");
+         return Math.max(config.mode === "taskbar" ? 0 : dockGeometry.frameInset, SettingsData.taskbarInsetForEdge(screen, isVertical ? "top" : "left"));
+     }
+     readonly property real primaryEndInset: {
+         if (isVertical && config.mode === "taskbar")
+-            return 0;
++            return ShellLayout.dockAdjacentThickness(screen, "bottom");
+         return Math.max(config.mode === "taskbar" ? 0 : dockGeometry.frameInset, SettingsData.taskbarInsetForEdge(screen, isVertical ? "bottom" : "right"));
+     }
++    // The frame still paints a side taskbar's chrome from the screen edge, under
++    // the bar bands it now starts after, so the dock joins a bar with the same
++    // rounded fillet as before and its own rounded corners stay hidden.
++    readonly property real chromeStartLead: isVertical && config.mode === "taskbar" ? primaryStartInset : 0
++    readonly property real chromeEndLead: isVertical && config.mode === "taskbar" ? primaryEndInset : 0
+     readonly property real availablePrimary: Math.max(0, (isVertical ? height : width) - (dockGeometry.margin + (usesConnectedFrameChrome ? 0 : borderThickness) + notchRadius) * 2 - primaryStartInset - primaryEndInset)
+     readonly property var shapeTarget: ({
+             width: dockBackground.targetWidth,
+@@ -276,9 +283,9 @@ FocusScope {
+         const presented = dock.geometryReady && (hostWindow?.visible ?? true) && (dock.reveal || dock.slideRunning) && dock.hasApps;
+         const phase = !presented ? "hidden" : ((!dock.reveal && dock.slideRunning) ? "closing" : (dock.slideRunning ? "opening" : "open"));
+         const bodyX = dock._dockWindowOriginX() + dockBackground.x + dockContainer.x + dockMouseArea.x + dockCore.x;
+-        const bodyY = dock._dockWindowOriginY() + dockBackground.y + dockContainer.y + dockMouseArea.y + dockCore.y;
++        const bodyY = dock._dockWindowOriginY() + dockBackground.y + dockContainer.y + dockMouseArea.y + dockCore.y - dock.chromeStartLead;
+         const bodyW = dock.hasApps ? dockBackground.width : 0;
+-        const bodyH = dock.hasApps ? dockBackground.height : 0;
++        const bodyH = dock.hasApps ? dockBackground.height + dock.chromeStartLead + dock.chromeEndLead : 0;
+         dockLease.publish({
+             "kind": "dock",
+             "screenName": dock._dockScreenName,
+@@ -788,7 +795,9 @@ FocusScope {
+                     readonly property real alongLength: (dock.isVertical ? surfaceMotion.currentHeight : surfaceMotion.currentWidth) + widgetStrip.totalMagnificationExpansion
+                     // The joins butt against a notch body, so both of its ends sit on device pixels.
+                     readonly property real alongSize: dock.notch ? Theme.snap(alongLength, dock.screenScale) : alongLength
+-                    readonly property real alongCentre: ((dock.isVertical ? parent.height : parent.width) - alongSize + dock.primaryStartInset - dock.primaryEndInset) / 2
++                    // dockMouseArea already sits between the insets; adding them here again
++                    // shifted the body by half their difference whenever they differed.
++                    readonly property real alongCentre: ((dock.isVertical ? parent.height : parent.width) - alongSize) / 2
+                     readonly property real alongOrigin: dock.isVertical ? dockMouseArea.y : dockMouseArea.x
+                     readonly property real alongStart: dock.notch ? Theme.snap(alongOrigin + alongCentre, dock.screenScale) - alongOrigin : Math.round(alongCentre)
+                     x: !dock.isVertical ? alongStart : (dock.config.position === SettingsData.Position.Right ? parent.width - width - dockGeometry.bodyEdgeMargin : dockGeometry.bodyEdgeMargin)

@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: JOCKER3201 <58137709+JOCKER3201@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 16:39:38 +0100
+Subject: [PATCH] Offer the left and right frame edges as launcher emerge sides
+
+The launcher host already places, animates and clips a connected launcher
+on the left or right frame edge (and retracts a dock there), but the
+settings only offered the bottom and top edges. Add Left and Right to the
+"Launcher emerge side" buttons, grey out the arc extender for them (it only
+shapes top and bottom launchers), and let the overview launcher slide in
+from a side edge too.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ quickshell/Modules/Settings/DBarTab.qml       | 11 +++++++----
+ .../OverviewLauncherOverlay.qml               | 19 +++++++++++++++++--
+ 2 files changed, 24 insertions(+), 6 deletions(-)
+
+diff --git a/quickshell/Modules/Settings/DBarTab.qml b/quickshell/Modules/Settings/DBarTab.qml
+index e351365a7..7b85e694f 100644
+--- a/quickshell/Modules/Settings/DBarTab.qml
++++ b/quickshell/Modules/Settings/DBarTab.qml
+@@ -440,15 +440,17 @@ Item {
+ 
+                 SettingsButtonGroupRow {
+                     settingKey: "frameLauncherEmergeSide"
+-                    tags: ["frame", "connected", "launcher", "modal", "emerge", "direction", "bottom", "top"]
++                    tags: ["frame", "connected", "launcher", "modal", "emerge", "direction", "bottom", "top", "left", "right"]
+                     visible: SettingsData.frameMode === "connected"
+                     text: I18n.tr("Launcher emerge side")
+-                    model: [I18n.tr("Bottom"), I18n.tr("Top")]
+-                    currentIndex: SettingsData.frameLauncherEmergeSide === "top" ? 1 : 0
++                    // Button order matches the stored values; bottom stays the fallback.
++                    readonly property var sides: ["bottom", "top", "left", "right"]
++                    model: [I18n.tr("Bottom"), I18n.tr("Top"), I18n.tr("Left"), I18n.tr("Right")]
++                    currentIndex: Math.max(0, sides.indexOf(SettingsData.frameLauncherEmergeSide))
+                     onSelectionChanged: (index, selected) => {
+                         if (!selected)
+                             return;
+-                        SettingsData.set("frameLauncherEmergeSide", index === 1 ? "top" : "bottom");
++                        SettingsData.set("frameLauncherEmergeSide", sides[index] ?? "bottom");
+                     }
+                 }
+ 
+@@ -457,6 +459,7 @@ Item {
+                     tags: ["frame", "connected", "launcher", "arc", "extender", "center"]
+                     visible: SettingsData.frameMode === "connected"
+                     text: I18n.tr("Arc extender")
++                    enabled: SettingsData.frameLauncherEmergeSide !== "left" && SettingsData.frameLauncherEmergeSide !== "right"
+                     checked: SettingsData.frameLauncherArcExtender
+                     onToggled: checked => SettingsData.set("frameLauncherArcExtender", checked)
+                 }
+diff --git a/quickshell/Modules/WorkspaceOverlays/OverviewLauncherOverlay.qml b/quickshell/Modules/WorkspaceOverlays/OverviewLauncherOverlay.qml
+index bbf98f3f4..7ba498406 100644
+--- a/quickshell/Modules/WorkspaceOverlays/OverviewLauncherOverlay.qml
++++ b/quickshell/Modules/WorkspaceOverlays/OverviewLauncherOverlay.qml
+@@ -329,6 +329,7 @@ Scope {
+                     id: spotlightContainer
+ 
+                     readonly property string connectedEmergeSide: SettingsData.frameLauncherEmergeSide || "bottom"
++                    readonly property bool _connectedSideways: connectedEmergeSide === "left" || connectedEmergeSide === "right"
+                     readonly property real _centerY: overlayWindow.useSpotlightStyle ? LauncherMetrics.spotlightY(parent.height, 0, 0) : (parent.height - height) / 2
+                     readonly property real _connectedRestY: {
+                         if (!Theme.isConnectedEffect || !overlayWindow.screen)
+@@ -337,10 +338,24 @@ Scope {
+                         return connectedEmergeSide === "top" ? inset : parent.height - height - inset;
+                     }
+                     readonly property real _connectedCollapsedY: connectedEmergeSide === "top" ? -height : parent.height
++                    readonly property real _centerX: (parent.width - width) / 2
++                    readonly property real _connectedRestX: {
++                        if (!overlayWindow.screen)
++                            return _centerX;
++                        const inset = SettingsData.frameEdgeInsetForSide(overlayWindow.screen, connectedEmergeSide);
++                        return connectedEmergeSide === "left" ? inset : parent.width - width - inset;
++                    }
++                    readonly property real _connectedCollapsedX: connectedEmergeSide === "left" ? -width : parent.width
+ 
+-                    x: Theme.snap((parent.width - width) / 2, overlayWindow.dpr)
++                    x: {
++                        if (!Theme.isConnectedEffect || !_connectedSideways)
++                            return Theme.snap(_centerX, overlayWindow.dpr);
++                        const rest = _connectedRestX;
++                        const collapsed = _connectedCollapsedX;
++                        return Theme.snap(collapsed + (rest - collapsed) * slideMorph.value, overlayWindow.dpr);
++                    }
+                     y: {
+-                        if (!Theme.isConnectedEffect)
++                        if (!Theme.isConnectedEffect || _connectedSideways)
+                             return Theme.snap(_centerY, overlayWindow.dpr);
+                         const rest = _connectedRestY;
+                         const collapsed = _connectedCollapsedY;

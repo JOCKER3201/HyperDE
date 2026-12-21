@@ -1,0 +1,88 @@
+Load the plugins of a bundle's plugin directory until they are switched off.
+
+DMS loads a plugin only when plugin_settings.json switches it on, so the
+plugins a bundle ships in DMS_SYSTEM_PLUGIN_DIR (patches/dms/0009) stayed off
+for everyone who had not switched them on by hand, while the bundle's default
+bar and dock (patches/dms/0006) already hold their widgets. With
+DMS_SYSTEM_PLUGIN_DIR set, a plugin from that directory now loads unless the
+user switched it off; switching it off stores "enabled": false, so the choice
+survives restarts. Plugins from /etc/xdg/quickshell/dms-plugins and from the
+user's plugin directory still stay off until the user switches them on.
+
+diff --git a/quickshell/Services/PluginService.qml b/quickshell/Services/PluginService.qml
+index 4afc1f5a7..63b838896 100644
+--- a/quickshell/Services/PluginService.qml
++++ b/quickshell/Services/PluginService.qml
+@@ -28,6 +28,9 @@ Singleton {
+     // DMS_SYSTEM_PLUGIN_DIR moves the system plugin directory, for example
+     // into the prefix of a bundle that ships DMS together with its plugins.
+     property string systemPluginDirectory: Quickshell.env("DMS_SYSTEM_PLUGIN_DIR") || "/etc/xdg/quickshell/dms-plugins"
++    // A bundle's plugins are part of it, so they load until the user switches
++    // them off; plugins in /etc/xdg stay off until the user switches them on.
++    readonly property bool systemPluginsOnByDefault: !!Quickshell.env("DMS_SYSTEM_PLUGIN_DIR")
+     readonly property string previewApiBase: Site.api + "/previews/"
+ 
+     property var knownManifests: ({})
+@@ -449,7 +452,8 @@ Singleton {
+             _loadPluginTranslations(manifest.id, dir);
+             const isPureDesktop = surfaces.length === 1 && surfaces[0] === "desktop";
+             const inSnapshot = (typeof CacheData !== "undefined" ? CacheData.disabledPluginsSnapshot || [] : []).includes(manifest.id);
+-            const enabled = !inSnapshot && (isPureDesktop || SettingsData.getPluginSetting(manifest.id, "enabled", false));
++            const enabledByDefault = sourceTag === "system" && systemPluginsOnByDefault;
++            const enabled = !inSnapshot && (isPureDesktop || SettingsData.getPluginSetting(manifest.id, "enabled", enabledByDefault));
+             if (enabled && !info.loaded && !installingPlugins[manifest.id])
+                 runStartupGate(manifest.id);
+             pluginListUpdated();
+diff --git a/quickshell/tests/plugin-bundle-default.test.mjs b/quickshell/tests/plugin-bundle-default.test.mjs
+new file mode 100644
+index 000000000..980f19d64
+--- /dev/null
++++ b/quickshell/tests/plugin-bundle-default.test.mjs
+@@ -0,0 +1,47 @@
++import assert from "node:assert/strict";
++import { readFileSync } from "node:fs";
++import vm from "node:vm";
++import test from "node:test";
++
++const source = readFileSync(new URL("../Services/PluginService.qml", import.meta.url), "utf8");
++
++function register({ sourceTag, bundle, stored, snapshot = [] }) {
++    const started = [];
++    const context = vm.createContext({
++        Object,
++        availablePlugins: {}, knownManifests: {}, pathToPluginId: {}, installingPlugins: {},
++        pluginSurfaceKeys: ["widget", "desktop", "daemon", "launcher", "dash", "dashCard"],
++        systemPluginsOnByDefault: bundle,
++        log: { error() {}, warn() {} },
++        SettingsData: {
++            getPluginSetting: (id, key, fallback) => stored !== undefined && id === "fixture" && key === "enabled" ? stored : fallback
++        },
++        CacheData: { disabledPluginsSnapshot: snapshot },
++        isPluginLoaded: () => false,
++        runStartupGate: id => started.push(id),
++        unloadPlugin() {}, _updateAvailablePluginsList() {}, _loadPluginTranslations() {}, pluginListUpdated() {}
++    });
++    context.root = context;
++    for (const match of source.matchAll(/^    function (\w+)\([^\n]*\)(?:: \w+)? \{\n[\s\S]*?^    \}/gm)) {
++        if (match[1] in context)
++            continue;
++        vm.runInContext(match[0], context);
++    }
++    context._onManifestParsed("/plugins/fixture/plugin.json", { id: "fixture", name: "Fixture", component: "./Widget.qml" }, sourceTag, 1);
++    return started.length > 0;
++}
++
++test("plugins from a bundle's plugin directory load until the user switches them off", () => {
++    const cases = [
++        [{ sourceTag: "system", bundle: true }, true],
++        [{ sourceTag: "system", bundle: true, stored: false }, false],
++        [{ sourceTag: "system", bundle: true, stored: true }, true],
++        [{ sourceTag: "system", bundle: true, snapshot: ["fixture"] }, false],
++        [{ sourceTag: "system", bundle: false }, false],
++        [{ sourceTag: "system", bundle: false, stored: true }, true],
++        [{ sourceTag: "user", bundle: true }, false],
++        [{ sourceTag: "user", bundle: true, stored: true }, true]
++    ];
++    for (const [setup, loads] of cases)
++        assert.equal(register(setup), loads, JSON.stringify(setup));
++});
