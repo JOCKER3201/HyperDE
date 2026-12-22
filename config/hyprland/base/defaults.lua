@@ -131,6 +131,17 @@ hl.config({
     },
 })
 
+-- A finger swiping from the bottom edge of a touchscreen navigates like
+-- Android's gesture navigation (patches/hyprland/0004, read by DMS's
+-- gestureNavigation plugin): up opens the app launcher, up and hold the window
+-- overview, along the edge the previous or next window. A tap near the edge
+-- still reaches the window; bottom_swipe_touch_zone sets how near, in px.
+hl.config({
+    gestures = {
+        bottom_swipe_touch = true,
+    },
+})
+
 
 ---------------------
 ---- KEYBINDINGS ----

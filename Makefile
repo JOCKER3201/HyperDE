@@ -179,11 +179,12 @@ $(call done,dms):
 	@touch $@
 
 # DMS plugins as "id:directory" (two come from repositories holding several
-# plugins). They share one prefix, dms-plugins, and go to its
-# share/dms-plugins, which the session hands DMS as DMS_SYSTEM_PLUGIN_DIR
-# (patches/dms/0009).
+# plugins; gestureNavigation is HyperDE's own and lives here). They share one
+# prefix, dms-plugins, and go to its share/dms-plugins, which the session hands
+# DMS as DMS_SYSTEM_PLUGIN_DIR (patches/dms/0009).
 DMS_PLUGINS := \
 	dankKDEConnect:dms-plugins/avengemedia/DankKDEConnect \
+	gestureNavigation:dms-plugins/gestureNavigation \
 	inlineKeyboard:dms-plugins/inlineKeyboard \
 	keyboardShortcuts:dms-plugins/keyboardShortcuts \
 	orbitBluetooth:dms-plugins/orbitBluetooth \
@@ -230,7 +231,8 @@ LICENSES_dms := dms/LICENSE dms/dux-qt-runtime/LICENSE dms/dux-qml-common/LICENS
 	$(FONTS)/material-design-icons/LICENSE $(FONTS)/nerd-fonts/LICENSE $(FONTS)/dm-serif-display/OFL.txt \
 	$(FONTS)/gochi-hand/OFL.txt $(FONTS)/google-sans-flex/OFL.txt $(FONTS)/notable/OFL.txt
 LICENSES_dms-plugins := dms-plugins/orbitBluetooth/LICENSE dms-plugins/avengemedia/LICENSE dms-plugins/hthienloc/LICENSE \
-	dms-plugins/keyboardShortcuts/LICENSE dms-plugins/inlineKeyboard/LICENSE
+	dms-plugins/keyboardShortcuts/LICENSE dms-plugins/inlineKeyboard/LICENSE dms-plugins/gestureNavigation/LICENSE \
+	dms-plugins/gestureNavigation/LICENSE-APACHE
 LICENSES_mpvbackground := mpvbackground/LICENSE
 PREFIXES := $(LIBS) hyprland dms dms-plugins mpvbackground
 

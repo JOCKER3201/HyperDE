@@ -1,0 +1,222 @@
+Report a swipe from the bottom edge of a touchscreen over IPC.
+
+Android navigates by gestures that start at the bottom edge: up to go home,
+up and hold for the recent apps, along the edge to the previous app. Its
+launcher watches every touch that lands in the bottom gesture area and takes
+it from the app only once the finger moves, so a tap there still reaches the
+app (Launcher3's OtherActivityInputConsumer, pilferPointers()).
+
+With gestures:bottom_swipe_touch set, a single finger that goes down within
+gestures:bottom_swipe_touch_zone pixels (default 32) of a monitor's bottom
+edge is watched the same way. It reaches the client as usual; once it has
+moved more than 8 pixels (Android's touch slop) up or along the edge, the
+client gets a touch cancel, the rest of the finger's events go nowhere, and
+the swipe is posted on the event socket instead:
+
+    bottomswipe>>begin,MONITOR,TIME,X,Y   where the finger went down, on MONITOR
+    bottomswipe>>move,TIME,DX,DY          the finger's offset from there
+    bottomswipe>>end,TIME,DX,DY           lifted
+    bottomswipe>>cancel                   the touch was cancelled
+
+TIME is the touch event's time in milliseconds, offsets are in logical
+pixels. A finger moving down into the edge, a second finger before the swipe
+started, a locked session and a drag and drop leave the touch to the client.
+What a swipe means is left to whoever listens, such as a desktop shell.
+
+diff --git a/src/config/values/ConfigValues.cpp b/src/config/values/ConfigValues.cpp
+index de08a2a..9fe8818 100644
+--- a/src/config/values/ConfigValues.cpp
++++ b/src/config/values/ConfigValues.cpp
+@@ -490,6 +490,8 @@ std::vector<SP<IValue>> Values::getConfigValues() {
+         MS<Bool>("gestures:workspace_swipe_touch", "enable workspace swiping from the edge of a touchscreen", false),
+         MS<Bool>("gestures:workspace_swipe_invert", "invert the direction (touchpad only)", true),
+         MS<Bool>("gestures:workspace_swipe_touch_invert", "invert the direction (touchscreen only)", false),
++        MS<Bool>("gestures:bottom_swipe_touch", "take a swipe from the bottom edge of a touchscreen from the client and report it as the bottomswipe IPC event", false),
++        MS<Int>("gestures:bottom_swipe_touch_zone", "in px, how close to the bottom edge of a touchscreen a bottom swipe has to start", 32, {.min = 1, .max = 500}),
+         MS<Int>("gestures:workspace_swipe_min_speed_to_force", "minimum speed in px per timepoint to force the change ignoring cancel_ratio.", 30, {.min = 0, .max = 200}),
+         MS<Float>("gestures:workspace_swipe_cancel_ratio", "how much the swipe has to proceed in order to commence it.", 0.5, {.min = 0, .max = 1}),
+         MS<Bool>("gestures:workspace_swipe_create_new", "whether a swipe right on the last workspace should create a new one.", true),
+diff --git a/src/managers/input/InputManager.hpp b/src/managers/input/InputManager.hpp
+index cad2406..7bb7eb0 100644
+--- a/src/managers/input/InputManager.hpp
++++ b/src/managers/input/InputManager.hpp
+@@ -78,10 +78,22 @@ struct STouchData {
+         Vector2D   origin;
+     };
+ 
++    // A single finger that went down near the bottom edge (gestures:bottom_swipe_touch). Until it moves it belongs to the
++    // client below; once it has moved up or along the edge, the client loses it and the swipe is reported over IPC.
++    struct SBottomSwipe {
++        WP<ITouch>    device;
++        int32_t       id = 0;
++        Vector2D      origin;
++        PHLMONITORREF monitor;
++        Vector2D      delta;
++        bool          started = false;
++    };
++
+     std::optional<SWorkspaceSwipe> workspaceSwipe;
+     std::vector<SConsumedTouch>    consumedTouches;
+     std::vector<SConsumedTouch>    heldTouches;
+     std::optional<SLongPress>      longPress;
++    std::optional<SBottomSwipe>    bottomSwipe;
+ 
+     WP<SSessionLockSurface>        touchFocusLockSurface;
+     PHLWINDOWREF                   touchFocusWindow;
+@@ -290,6 +302,10 @@ class CInputManager {
+     void                startTouchLongPress(SP<ITouch> device, int32_t id, const Vector2D& origin);
+     void                onTouchLongPress();
+ 
++    void                startTouchBottomSwipe(SP<ITouch> device, int32_t id, const Vector2D& origin, PHLMONITOR monitor);
++    void                moveTouchBottomSwipe(uint32_t timeMs, const Vector2D& normalizedPos);
++    void                endTouchBottomSwipe(uint32_t timeMs, bool cancelled);
++
+     SP<CTabletTool>    ensureTabletToolPresent(SP<Aquamarine::ITabletTool>);
+ 
+     void               applyConfigToKeyboard(SP<IKeyboard>);
+diff --git a/src/managers/input/Touch.cpp b/src/managers/input/Touch.cpp
+index 94f14e2..054f5ec 100644
+--- a/src/managers/input/Touch.cpp
++++ b/src/managers/input/Touch.cpp
+@@ -14,14 +14,20 @@
+ #include "../../pointer/PointerManager.hpp"
+ #include "../../helpers/time/Time.hpp"
+ #include "../eventLoop/EventLoopManager.hpp"
++#include "../../ipc/s2/S2.hpp"
+ #include "debug/log/Logger.hpp"
+ #include "UnifiedWorkspaceSwipeGesture.hpp"
+ 
++#include <format>
+ #include <linux/input-event-codes.h>
+ 
+ // How far, in logical pixels, a resting finger may wander before it counts as moving and no long press comes of it.
+ static constexpr double LONG_PRESS_SLOP = 10;
+ 
++// How far, in logical pixels, a finger from the bottom edge moves before the swipe takes it from the client: Android's
++// touch slop, 8 dp.
++static constexpr double BOTTOM_SWIPE_SLOP = 8;
++
+ void CInputManager::onTouchDown(ITouch::SDownEvent e) {
+     m_lastInputTouch = true;
+ 
+@@ -49,8 +55,10 @@ void CInputManager::onTouchDown(ITouch::SDownEvent e) {
+         .id     = e.touchID,
+     });
+ 
+-    // A second finger makes it a gesture, not a long press.
++    // A second finger makes it a gesture, not a long press, nor a swipe from the bottom edge unless that one is under way.
+     cancelTouchLongPress();
++    if (m_touchData.bottomSwipe && (!m_touchData.bottomSwipe->started || m_touchData.bottomSwipe->device.expired()))
++        m_touchData.bottomSwipe.reset();
+ 
+     // Keep every suppressed finger consumed through its up or hardware cancel, even if the swipe is cancelled internally.
+     if (m_touchData.workspaceSwipe || !m_touchData.consumedTouches.empty() || g_pUnifiedWorkspaceSwipe->isGestureInProgress()) {
+@@ -168,8 +176,10 @@ void CInputManager::onTouchDown(ITouch::SDownEvent e) {
+ 
+     g_pSeatManager->sendTouchDown(m_touchData.touchFocusSurface.lock(), e.timeMs, e.touchID, local);
+ 
+-    if (!m_touchData.touchFocusLockSurface && m_touchData.heldTouches.size() == 1)
++    if (!m_touchData.touchFocusLockSurface && m_touchData.heldTouches.size() == 1) {
+         startTouchLongPress(e.device, e.touchID, TOUCH_COORDS);
++        startTouchBottomSwipe(e.device, e.touchID, TOUCH_COORDS, PMONITOR);
++    }
+ }
+ 
+ void CInputManager::onTouchUp(ITouch::SUpEvent e, SP<ITouch> device) {
+@@ -178,6 +188,8 @@ void CInputManager::onTouchUp(ITouch::SUpEvent e, SP<ITouch> device) {
+     std::erase_if(m_touchData.heldTouches, [&e, &device](const auto& touch) { return touch.device == device && touch.id == e.touchID; });
+     if (m_touchData.longPress && m_touchData.longPress->device == device && m_touchData.longPress->id == e.touchID)
+         cancelTouchLongPress();
++    if (m_touchData.bottomSwipe && m_touchData.bottomSwipe->device == device && m_touchData.bottomSwipe->id == e.touchID)
++        endTouchBottomSwipe(e.timeMs, false);
+ 
+     Event::SCallbackInfo info;
+     Event::bus()->m_events.input.touch.up.emit(e, info);
+@@ -210,6 +222,8 @@ void CInputManager::onTouchCancel(ITouch::SCancelEvent e, SP<ITouch> device) {
+     std::erase_if(m_touchData.heldTouches, [&e, &device](const auto& touch) { return touch.device == device && touch.id == e.touchID; });
+     if (m_touchData.longPress && m_touchData.longPress->device == device && m_touchData.longPress->id == e.touchID)
+         cancelTouchLongPress();
++    if (m_touchData.bottomSwipe && m_touchData.bottomSwipe->device == device && m_touchData.bottomSwipe->id == e.touchID)
++        endTouchBottomSwipe(e.timeMs, true);
+ 
+     // Aquamarine forwards libinput's seat slot for cancel, so this terminates one contact, just like up.
+     std::erase_if(m_touchData.consumedTouches, [&e, &device](const auto& touch) { return touch.device == device && touch.id == e.touchID; });
+@@ -239,6 +253,10 @@ void CInputManager::onTouchMove(ITouch::SMotionEvent e, SP<ITouch> device) {
+         m_touchData.lastTouchPos.distance(m_touchData.longPress->origin) > LONG_PRESS_SLOP)
+         cancelTouchLongPress();
+ 
++    // May take the finger from the client, which then makes it a consumed touch below.
++    if (m_touchData.bottomSwipe && m_touchData.bottomSwipe->device == device && m_touchData.bottomSwipe->id == e.touchID)
++        moveTouchBottomSwipe(e.timeMs, e.pos);
++
+     Event::SCallbackInfo info;
+     Event::bus()->m_events.input.touch.motion.emit(e, info);
+     if (info.cancelled)
+@@ -347,3 +365,67 @@ void CInputManager::onTouchLongPress() {
+         g_pSeatManager->sendPointerFrame();
+     }
+ }
++
++void CInputManager::startTouchBottomSwipe(SP<ITouch> device, int32_t id, const Vector2D& origin, PHLMONITOR monitor) {
++    static auto PBOTTOMSWIPE = CConfigValue<Config::INTEGER>("gestures:bottom_swipe_touch");
++    static auto PZONE        = CConfigValue<Config::INTEGER>("gestures:bottom_swipe_touch_zone");
++
++    m_touchData.bottomSwipe.reset();
++    if (!*PBOTTOMSWIPE || !monitor || origin.y < monitor->m_position.y + monitor->m_size.y - *PZONE)
++        return;
++
++    m_touchData.bottomSwipe = STouchData::SBottomSwipe{
++        .device  = device,
++        .id      = id,
++        .origin  = origin,
++        .monitor = monitor,
++    };
++}
++
++void CInputManager::moveTouchBottomSwipe(uint32_t timeMs, const Vector2D& normalizedPos) {
++    auto&      swipe   = *m_touchData.bottomSwipe;
++    const auto MONITOR = swipe.monitor.lock();
++    if (!MONITOR) {
++        m_touchData.bottomSwipe.reset();
++        return;
++    }
++
++    swipe.delta = MONITOR->m_position + (normalizedPos * MONITOR->m_size) - swipe.origin;
++
++    if (!swipe.started) {
++        if (swipe.delta.size() <= BOTTOM_SWIPE_SLOP)
++            return;
++
++        // Down into the edge is no swipe from it, and a locked session or a drag keeps its touch.
++        if ((swipe.delta.y > 0 && swipe.delta.y >= std::abs(swipe.delta.x)) || g_pSessionLockManager->isSessionLocked() || PROTO::data->dndActive()) {
++            m_touchData.bottomSwipe.reset();
++            return;
++        }
++
++        // The client saw the finger go down and sees no more of it, so it makes neither a tap nor a drag of it.
++        swipe.started = true;
++        cancelTouchLongPress();
++        g_pSeatManager->sendTouchCancel();
++        m_touchData.consumedTouches.emplace_back(STouchData::SConsumedTouch{
++            .device = swipe.device,
++            .id     = swipe.id,
++        });
++
++        const auto LOCAL = swipe.origin - MONITOR->m_position;
++        IPC::Socket2::sock()->postEvent({.event = "bottomswipe", .data = std::format("begin,{},{},{:.0f},{:.0f}", MONITOR->m_name, timeMs, LOCAL.x, LOCAL.y)});
++    }
++
++    IPC::Socket2::sock()->postEvent({.event = "bottomswipe", .data = std::format("move,{},{:.1f},{:.1f}", timeMs, swipe.delta.x, swipe.delta.y)});
++}
++
++void CInputManager::endTouchBottomSwipe(uint32_t timeMs, bool cancelled) {
++    const auto SWIPE = *m_touchData.bottomSwipe;
++    m_touchData.bottomSwipe.reset();
++    if (!SWIPE.started)
++        return;
++
++    if (cancelled)
++        IPC::Socket2::sock()->postEvent({.event = "bottomswipe", .data = "cancel"});
++    else
++        IPC::Socket2::sock()->postEvent({.event = "bottomswipe", .data = std::format("end,{},{:.1f},{:.1f}", timeMs, SWIPE.delta.x, SWIPE.delta.y)});
++}

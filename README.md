@@ -19,7 +19,7 @@ for experiments, and updating them cannot break HyperDE.
 | `hyprland` | the compositor, with `hyprctl` and `start-hyprland` |
 | `hyprutils`, `hyprlang`, `hyprcursor`, `hyprgraphics`, `aquamarine`, `hyprwire` | the libraries Hyprland links against |
 | `dms` | DankMaterialShell (upstream `dux-shell`), with its Qt runtime (`dux-qt-runtime`) and QML library (`dux-qml-common`) as nested submodules |
-| `dms-plugins/*` | the DMS plugins: inlineKeyboard (an on-screen keyboard), keyboardShortcuts, orbitBluetooth, and dankKDEConnect and quickCapture from two repositories that hold several plugins |
+| `dms-plugins/*` | the DMS plugins: inlineKeyboard (an on-screen keyboard), keyboardShortcuts, orbitBluetooth, and dankKDEConnect and quickCapture from two repositories that hold several plugins; gestureNavigation (swipes from the bottom edge) is HyperDE's own and no submodule |
 | `mpvbackground` | the video screensaver and wallpaper daemon and its settings app |
 
 `make components` writes the exact versions; the release tarball carries that
@@ -201,6 +201,23 @@ clipboard entries, the seekbar and the keys of the on-screen keyboard
 (`patches/dms/0014`, `patches/dms-plugins/inlineKeyboard/0004`); its other
 elements still open their right-click menu on a long press.
 
+A finger swiping from the bottom edge navigates like Android's gesture
+navigation: up opens the window overview (released from 10 px above the edge
+to where the feedback card stops rising; further up, the app launcher), along
+the edge to the right the previous window and to the left the next one.
+Hyprland watches fingers that go down near the bottom edge
+(`gestures.bottom_swipe_touch`, on in `defaults`, and
+`bottom_swipe_touch_zone`, 32 px; `patches/hyprland/0004`) and takes one from
+the window under it only once it moves up or along the edge, so a tap there
+still reaches the window. It reports the swipe as the `bottomswipe` event, and
+the gestureNavigation plugin (`dms-plugins/gestureNavigation`) shows it and
+decides as Android's launcher does. In tablet mode a handle marks the edge.
+Its window overview shows one workspace at a time over the area windows get,
+the windows laid out side by side as GNOME Shell lays them out; a swipe
+across goes to the next or previous workspace (past the last one, a new one),
+a window dragged up out of it closes, and one held still can be carried to
+another workspace or a new one.
+
 ## HyperDE's own settings
 
 `~/.config/hyperde/config.toml` (optional, see `config.example.toml`):
@@ -320,6 +337,10 @@ license (`patches/dms/LICENSE`), the dux-qt-runtime patch under the GNU LGPL
 `LICENSE-GPL`), the inlineKeyboard patches under the GNU GPL 3.0
 (`patches/dms-plugins/inlineKeyboard/LICENSE`) and the Hyprland patches under
 Hyprland's BSD 3-Clause license (`patches/hyprland/LICENSE`). The components
-are submodules under their own licenses.
+are submodules under their own licenses. The gestureNavigation plugin, HyperDE's
+own, is under the GNU GPL 3.0 or later (`dms-plugins/gestureNavigation/LICENSE`),
+as it ports GNOME Shell's window layout; its gesture thresholds and pause
+detection come from AOSP's Launcher3 under the Apache License 2.0
+(`dms-plugins/gestureNavigation/LICENSE-APACHE`).
 
 Version 0.0.1.
