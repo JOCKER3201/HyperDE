@@ -243,6 +243,11 @@ hyperde tablet auto          # follow the switch again
 
 DMS's on-screen keyboard (inlineKeyboard, `patches/dms-plugins/inlineKeyboard/0001`)
 shows its bar button only in tablet mode and closes when tablet mode ends.
+Docked on DMS's frame, the keyboard becomes part of it: the frame's band runs
+up to the top of the keyboard, with the frame's own rounded inner corners and
+shadow (`patches/dms/0013`), and the keys and buttons look like the widgets on
+the bar, in the colour, transparency, outline and widget style set for the
+bar (`patches/dms-plugins/inlineKeyboard/0003`).
 
 Some convertibles report their tablet mode switch only while the sensor hub's
 accelerometer is on, and Linux leaves it off unless a program asks for it.

@@ -1,0 +1,82 @@
+Let a surface other than a bar or dock take room inside the frame.
+
+A docked on-screen keyboard (the inlineKeyboard plugin) covers the bottom of
+the screen above DMS's frame. Drawn as a card of its own, it never matched the
+frame: the frame's cut-out ran on behind it, and in front stood a card with
+corners of its own and the wallpaper showing beside them.
+
+ShellLayout.setFrameExtension(owner, screen, side, size) now records the room
+such a surface takes at an edge, and the frame's cut-out ends that much
+further in. The frame's band, its rounded inner corners and its shadow then
+run around the surface as they run around a bar. Only the frame's drawing,
+input mask and blur follow an extension. Exclusive zones, bars, docks,
+popouts and everything else placed by the frame's reservation stay where they
+were.
+
+diff --git a/quickshell/Common/ShellLayout.qml b/quickshell/Common/ShellLayout.qml
+index 1541dfb17..dcb5b0c3f 100644
+--- a/quickshell/Common/ShellLayout.qml
++++ b/quickshell/Common/ShellLayout.qml
+@@ -163,6 +163,34 @@ Singleton {
+         return band?.frameReservation ?? 0;
+     }
+ 
++    // Room a surface other than a bar or dock (a docked on-screen keyboard) takes at an edge inside the frame:
++    // { screen: { side: { owner: px } } }. The frame's cut-out ends that much further in and runs around it.
++    property var frameExtensions: ({})
++
++    function setFrameExtension(owner, screen, side, size) {
++        const name = typeof screen === "string" ? screen : screen?.name;
++        if (!owner || !name || !Resolver.edges.includes(side))
++            return;
++        const px = Math.max(0, Math.round(size || 0));
++        if ((frameExtensions[name]?.[side]?.[owner] ?? 0) === px)
++            return;
++        const owners = Object.assign({}, frameExtensions[name]?.[side]);
++        if (px > 0)
++            owners[owner] = px;
++        else
++            delete owners[owner];
++        const sides = Object.assign({}, frameExtensions[name]);
++        sides[side] = owners;
++        const next = Object.assign({}, frameExtensions);
++        next[name] = sides;
++        frameExtensions = next;
++    }
++
++    function frameExtension(screen, side) {
++        const name = typeof screen === "string" ? screen : screen?.name;
++        return Object.values(frameExtensions[name]?.[side] ?? {}).reduce((sum, px) => sum + px, 0);
++    }
++
+     function frameContentInset(screen, barId, side) {
+         const layout = forScreen(screen);
+         const band = layout?.edges[side];
+diff --git a/quickshell/Modules/Frame/FrameWindow.qml b/quickshell/Modules/Frame/FrameWindow.qml
+index ce7e96fc3..df8758ac7 100644
+--- a/quickshell/Modules/Frame/FrameWindow.qml
++++ b/quickshell/Modules/Frame/FrameWindow.qml
+@@ -595,19 +595,19 @@ PanelWindow {
+ 
+     readonly property int cutoutTopInset: {
+         SettingsData.barConfigs;
+-        return win._regionInt(SettingsData.frameEdgeReservation(win.targetScreen, "top"));
++        return win._regionInt(SettingsData.frameEdgeReservation(win.targetScreen, "top") + ShellLayout.frameExtension(win.targetScreen, "top"));
+     }
+     readonly property int cutoutBottomInset: {
+         SettingsData.barConfigs;
+-        return win._regionInt(SettingsData.frameEdgeReservation(win.targetScreen, "bottom"));
++        return win._regionInt(SettingsData.frameEdgeReservation(win.targetScreen, "bottom") + ShellLayout.frameExtension(win.targetScreen, "bottom"));
+     }
+     readonly property int cutoutLeftInset: {
+         SettingsData.barConfigs;
+-        return win._regionInt(SettingsData.frameEdgeReservation(win.targetScreen, "left"));
++        return win._regionInt(SettingsData.frameEdgeReservation(win.targetScreen, "left") + ShellLayout.frameExtension(win.targetScreen, "left"));
+     }
+     readonly property int cutoutRightInset: {
+         SettingsData.barConfigs;
+-        return win._regionInt(SettingsData.frameEdgeReservation(win.targetScreen, "right"));
++        return win._regionInt(SettingsData.frameEdgeReservation(win.targetScreen, "right") + ShellLayout.frameExtension(win.targetScreen, "right"));
+     }
+     readonly property int cutoutWidth: Math.max(0, win._windowRegionWidth - win.cutoutLeftInset - win.cutoutRightInset)
+     readonly property int cutoutHeight: Math.max(0, win._windowRegionHeight - win.cutoutTopInset - win.cutoutBottomInset)

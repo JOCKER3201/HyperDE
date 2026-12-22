@@ -1,0 +1,486 @@
+Let DMS's frame hold the docked keyboard, and dress its keys like the bar.
+
+With a DMS that takes extensions of its frame (patches/dms/0013 in HyperDE),
+the docked keyboard on the frame claims its height at the bottom edge while it
+is shown. The frame's band then reaches up to the top of the keyboard with
+the frame's own rounded inner corners, shadow and blur, and the card draws no
+background. Its background opacity setting has nothing left to act on, so the
+transparency panel shows only the key opacity; DMS's frame opacity applies.
+
+Keys and buttons resting on the frame take the look of the widgets on DMS's
+bar, from the settings of the primary bar: the widget colour and
+transparency, the outline (colour, opacity and thickness), the corners of the
+widget style, the bar's ripple and its text and icon colours. Modifiers and
+the other special keys stay a shade lighter than the rest. A floating
+keyboard, and a DMS without frame extensions, keep the plugin's own look.
+
+diff --git a/CandidateBar.qml b/CandidateBar.qml
+index 0af5b95..937fc6c 100644
+--- a/CandidateBar.qml
++++ b/CandidateBar.qml
+@@ -124,7 +124,7 @@ Item {
+                         height: animH
+                         // 胶囊形：半径取一半高度
+                         radius: Theme.fullRadius(width, animH)
+-                        color: isFirst ? Theme.chipSurface : "transparent"
++                        color: isFirst ? candArea.controller.buttonFill : "transparent"
+                         // 布局完成前 target* 是 0，这时候启动动画只会把起点写成 0
+                         onTargetWChanged: {
+                             if (capsule.snapping || capsule.targetW <= 0)
+@@ -317,7 +317,7 @@ Item {
+                 tooltipText: candArea.controller && candArea.controller.tooltips ? (candArea.controller.candListOpen ? I18n.trFor("inlineKeyboard", "Collapse candidates") : I18n.trFor("inlineKeyboard", "Expand candidates")) : ""
+                 iconSize: Math.round(candArea.controller.quickH * 0.5)
+                 iconColor: candArea.controller.candListOpen ? Theme.primary : Theme.withAlpha(candArea.controller.fg, Alpha.Strong)
+-                backgroundColor: Theme.chipSurface
++                backgroundColor: candArea.controller.buttonFill
+                 stateColor: Theme.primary
+                 onClicked: tapAt()
+             }
+diff --git a/CandidatePanel.qml b/CandidatePanel.qml
+index 3ecb0d0..0fba55b 100644
+--- a/CandidatePanel.qml
++++ b/CandidatePanel.qml
+@@ -353,8 +353,8 @@ Item {
+             // 固定高度（见 sideKeyH 的说明），不跟随候选行高
+             height: candList.sideKeyH
+             // 圆角、底色、图标色都跟主键盘的特殊键一致（Tab / Enter 那种）：这一列是键区的一部分，不该看起来像另一套控件。
+-            radius: Math.min(Theme.cornerRadius, candList.sideKeyH * 0.18)
+-            color: Theme.chipSurfaceNested
++            radius: candList.controller ? candList.controller.keyRadius(width, candList.sideKeyH) : Math.min(Theme.cornerRadius, candList.sideKeyH * 0.18)
++            color: candList.controller ? candList.controller.keyFillSpecial : Theme.chipSurfaceNested
+             opacity: press.pressed ? Alpha.High : 1
+ 
+             DIcon {
+diff --git a/EmojiCategoryBar.qml b/EmojiCategoryBar.qml
+index c4c9df7..d546939 100644
+--- a/EmojiCategoryBar.qml
++++ b/EmojiCategoryBar.qml
+@@ -69,7 +69,7 @@ Item {
+                     height: Math.round(bar.height * 0.72)
+                     y: (bar.height - height) / 2
+                     text: modelData.label
+-                    backgroundColor: active ? Theme.primary : Theme.chipSurface
++                    backgroundColor: active ? Theme.primary : bar.controller.buttonFill
+                     textColor: active ? Theme.onPrimary : Theme.withAlpha(bar.controller.fg, Alpha.Bright)
+                     onClicked: bar.controller.emojiCategory = modelData.id
+                 }
+diff --git a/EmojiPanel.qml b/EmojiPanel.qml
+index cd4e356..b5f20d5 100644
+--- a/EmojiPanel.qml
++++ b/EmojiPanel.qml
+@@ -231,7 +231,7 @@ Item {
+             iconName: "backspace"
+             iconSize: Math.round(height * 0.5)
+             iconColor: Theme.withAlpha(panel.controller.fg, Alpha.Bright)
+-            backgroundColor: backRepeat.running ? Theme.withAlpha(Theme.primary, Alpha.StateLayer) : Theme.chipSurface
++            backgroundColor: backRepeat.running ? Theme.withAlpha(Theme.primary, Alpha.StateLayer) : panel.controller.buttonFill
+             stateColor: Theme.primary
+             tooltipText: controller.tooltips ? I18n.trFor("inlineKeyboard", "Backspace") : ""
+ 
+diff --git a/Key.qml b/Key.qml
+index 80f99dd..1494dc0 100644
+--- a/Key.qml
++++ b/Key.qml
+@@ -139,15 +139,23 @@ Item {
+     // 形状差异才是稳的。Theme.primaryContainer 也不能用——DMS 会给它叠 elevation 淡化。
+     readonly property bool lockedLook: (isModifier && modifierState > 1) || active
+     readonly property bool activeLook: isModifier && modifierState === 1
++    // The look the card sets (KeyboardCard: keyFill and the rest); the defaults are the plugin's own chips.
++    property color fill: Theme.chipSurface
++    property color fillSpecial: Theme.chipSurfaceNested
++    property real outlineWidth: 0
++    property color outlineColor: "transparent"
++    property color rippleColor: Theme.primary
++    property real cornerRadius: Math.min(Theme.cornerRadius, root.keyH * root.cornerRatio)
++    property color iconColor: fg
+     readonly property color fillColor: {
+         if (lockedLook)
+             return Theme.primary;
+ 
+         // Fn 和其它修饰键一样：激活靠描边、锁定靠实心，不再单独用淡底
+         if (isModifier)
+-            return Theme.chipSurfaceNested;
++            return root.fillSpecial;
+ 
+-        return Theme.chipSurface;
++        return root.fill;
+     }
+     readonly property color labelColor: {
+         if (lockedLook)
+@@ -159,7 +167,8 @@ Item {
+         // 描边态：主题色文字
+         return fg;
+     }
+-    readonly property color fg: Theme.surfaceText
++    readonly property color glyphColor: lockedLook || activeLook ? labelColor : iconColor
++    property color fg: Theme.surfaceText
+     readonly property real activeBorderWidth: Theme.outlineWidthFocused
+     // 常态描边粗细，由设置项给（0 = 不画）。激活态仍用主题的聚焦描边
+     property real borderWidth: 0
+@@ -184,6 +193,18 @@ Item {
+     height: keyH * span + Math.max(0, span - 1) * gap
+     enabled: !isSpacer
+ 
++    // The outline DMS's bar draws around its widgets: just outside the key, so the key keeps its size.
++    Rectangle {
++        anchors.fill: bg
++        anchors.margins: -root.outlineWidth
++        visible: !root.isSpacer && root.outlineWidth > 0
++        opacity: root.keyOpacity
++        radius: bg.radius + root.outlineWidth
++        color: "transparent"
++        border.width: root.outlineWidth
++        border.color: root.outlineColor
++    }
++
+     Rectangle {
+         id: bg
+ 
+@@ -191,7 +212,7 @@ Item {
+         visible: !root.isSpacer
+         opacity: root.keyOpacity
+         clip: true
+-        radius: Math.min(Theme.cornerRadius, root.keyH * root.cornerRatio)
++        radius: root.cornerRadius
+         // 底色见上面的 fillColor；激活态不改底色，靠下面这圈描边表示
+         color: root.fillColor
+         border.width: root.activeLook ? root.activeBorderWidth : root.borderWidth
+@@ -202,7 +223,7 @@ Item {
+ 
+             anchors.fill: parent
+             cornerRadius: bg.radius
+-            rippleColor: Theme.primary
++            rippleColor: root.rippleColor
+         }
+ 
+         Column {
+@@ -237,7 +258,7 @@ Item {
+                 visible: root.iconName !== "" && !root.iconIsImage && root.topLabel === "" && root.bottomLabel === ""
+                 name: root.iconName
+                 size: Math.round(root.keyH * (root.bigIcon ? root.bigIconRatio : root.iconRatio))
+-                color: root.labelColor
++                color: root.glyphColor
+             }
+ 
+             Image {
+@@ -256,7 +277,7 @@ Item {
+ 
+                 layer.effect: MultiEffect {
+                     colorization: 1
+-                    colorizationColor: root.labelColor
++                    colorizationColor: root.glyphColor
+                 }
+ 
+             }
+diff --git a/KeyGrid.qml b/KeyGrid.qml
+index 0c0135b..7dae9e9 100644
+--- a/KeyGrid.qml
++++ b/KeyGrid.qml
+@@ -140,6 +140,14 @@ Item {
+             winKeyStyle: grid.c.winKeyStyle
+             winKeyCustomIcon: grid.c.winKeyCustomIcon
+             keyOpacity: grid.c.keyOpacity
++            fill: grid.c.keyFill
++            fillSpecial: grid.c.keyFillSpecial
++            outlineWidth: grid.c.keyOutlineWidth
++            outlineColor: grid.c.keyOutlineColor
++            rippleColor: grid.c.keyRipple
++            cornerRadius: grid.c.keyRadius(keyItem.width, grid.c.keyH)
++            fg: grid.c.fg
++            iconColor: grid.c.iconFg
+             active: modelData.key.active === true
+             x: modelData.col * (grid.c.unit + grid.c.gap)
+             y: modelData.row * (grid.c.keyH + grid.c.gap)
+diff --git a/KeyboardCard.qml b/KeyboardCard.qml
+index 7807971..de8f8cf 100644
+--- a/KeyboardCard.qml
++++ b/KeyboardCard.qml
+@@ -12,6 +12,7 @@ import "modifiers.js" as Modifiers
+ import "motion.js" as Motion
+ import qs.Common
+ import qs.DCommon.Widgets
++import qs.Modules.DBar
+ 
+ // 键盘主体：顶部快捷条 + 候选/快捷栏 + 键区（或功能列表） + 底部把手条
+ Rectangle {
+@@ -174,7 +175,7 @@ Rectangle {
+     readonly property var candidates: root.fcitxCandidates
+     readonly property string preedit: root.fcitxPreedit
+     readonly property int preeditCursor: root.fcitxPreeditCursor
+-    readonly property color fg: Theme.surfaceText
++    readonly property color fg: root.barLook ? Theme.widgetTextColor : Theme.surfaceText
+     // 顶部快捷条高度 = 圆形按钮直径（按钮填满这一行）。
+     // 窗口总会传 metrics.quickH，这里的默认值只是没接线时的兜底，比例要和 KeyboardMetrics.quickBarRatio 保持一致。
+     property real quickH: Math.round(keyH * 0.78)
+@@ -221,6 +222,36 @@ Rectangle {
+     // the bottom corners follow the frame's inner corners; a narrower card stands flat on the frame.
+     property bool frameAttached: false
+     readonly property color frameColor: Theme.frameSurfaceColor
++    // Hosted by the frame (KeyboardWindow.frameHosted), the card draws no background, and keys and buttons look like the
++    // widgets on DMS's bar: the colour, transparency, outline and corners set for the primary bar.
++    property bool frameHosted: false
++    readonly property bool barLook: root.frameHosted
++    readonly property var barConfig: ShellLayout.primaryBar
++    readonly property color keyFill: root.barLook ? BarMetrics.widgetFill(root.barConfig) : Theme.chipSurface
++    // Modifiers and the other special keys stand a shade lighter, as DMS's nested chips do.
++    readonly property color keyFillSpecial: root.barLook ? Theme.withAlpha(Theme.blend(root.keyFill, Theme.surfaceText, 0.05), root.keyFill.a) : Theme.chipSurfaceNested
++    readonly property real keyOutlineWidth: root.barLook && (root.barConfig?.widgetOutlineEnabled ?? false) ? (root.barConfig?.widgetOutlineThickness ?? Theme.outlineWidth) : 0
++    readonly property color keyOutlineColor: {
++        const opacity = root.barConfig?.widgetOutlineOpacity ?? 1;
++        switch (root.barConfig?.widgetOutlineColor || "primary") {
++        case "surfaceText":
++            return Theme.withAlpha(Theme.surfaceText, opacity);
++        case "secondary":
++            return Theme.withAlpha(Theme.secondary, opacity);
++        default:
++            return Theme.withAlpha(Theme.primary, opacity);
++        }
++    }
++    readonly property color buttonFill: root.barLook ? root.keyFill : Theme.chipSurface
++    readonly property color keyRipple: root.barLook ? Theme.surfaceText : Theme.primary
++    readonly property color iconFg: root.barLook ? Theme.widgetIconColor : Theme.surfaceText
++
++    function keyRadius(width, height) {
++        if (!root.barLook)
++            return Math.min(Theme.cornerRadius, height * 0.18);
++        return BarMetrics.pillRadius(Math.min(width, height), BarMetrics.widgetStyle(root.barConfig));
++    }
++
+     // 候选列表页的数据源：真实全量候选优先；调试注入的 {i,t} 兜底
+     property var debugCandModel: []
+     // addon 推的顶部候选也是纯字符串数组，同样要缓存成 {i,t}，否则 candListModel 每次求值都要 map 一遍（18 个对象/次）。
+@@ -1040,11 +1071,11 @@ Rectangle {
+     width: unit * root.layoutModule.rowUnits + gap * (root.layoutModule.rowUnits - 1) + pad * 2
+     // 和 Column 的结构逐项对齐，一项都不能少：这里也必须用同一个表达式，否则 Column 内容比卡片高、最后一项被挤出去。
+     height: pad + Math.max(quickH, candH) + gap + layoutRowCount * keyH + Math.max(0, layoutRowCount - 1) * gap + handleH
+-    radius: root.frameAttached ? Theme.frameRadius : Theme.windowRadius
++    radius: root.frameHosted ? 0 : root.frameAttached ? Theme.frameRadius : Theme.windowRadius
+     bottomLeftRadius: root.frameAttached && !root.dockFill ? 0 : radius
+     bottomRightRadius: root.frameAttached && !root.dockFill ? 0 : radius
+     // 卡片底跟 DMS 设置页同色（hostSurface），透明度仍由插件设置控制
+-    color: root.frameAttached ? Qt.rgba(root.frameColor.r, root.frameColor.g, root.frameColor.b, root.frameColor.a * bgOpacity) : Theme.withAlpha(Theme.hostSurface, bgOpacity)
++    color: root.frameHosted ? "transparent" : root.frameAttached ? Qt.rgba(root.frameColor.r, root.frameColor.g, root.frameColor.b, root.frameColor.a * bgOpacity) : Theme.withAlpha(Theme.hostSurface, bgOpacity)
+     border.width: root.frameAttached ? 0 : root.borderWidth
+     // 边框跟背景一起淡出，否则背景调透明后还留一圈实色描边
+     border.color: Theme.withAlpha(Theme.primary, bgOpacity)
+diff --git a/KeyboardWindow.qml b/KeyboardWindow.qml
+index 6ef2284..05f12f0 100644
+--- a/KeyboardWindow.qml
++++ b/KeyboardWindow.qml
+@@ -148,6 +148,31 @@ PanelWindow {
+     readonly property real availableWidth: root.width > 0 ? root.width : (root.screen ? root.screen.width : 1280)
+     // Resting on DMS's frame, the keyboard takes the frame's colour and rounding, as if the frame grew up around it.
+     readonly property bool frameAttached: SettingsData.frameEnabled && !!root.screen && ShellLayout.frameReservation(root.screen, "bottom") > 0
++    // A DMS that takes extensions of its frame (patches/dms/0013 in HyperDE) runs the frame's band up to the top of the
++    // keyboard: the band, the rounded inner corners and the shadow then come from the frame itself, as at its other
++    // edges, and the card draws no background of its own.
++    readonly property bool frameHosted: root.frameAttached && typeof ShellLayout.setFrameExtension === "function"
++    // The card itself, not metrics.cardHeight: a candidate bar taller than the quick bar makes the card taller.
++    readonly property int frameExtension: root.frameHosted && root.visible ? Math.ceil(card.height) : 0
++    property string extendedScreen: ""
++
++    function updateFrameExtension() {
++        if (typeof ShellLayout.setFrameExtension !== "function")
++            return;
++        const name = root.screen ? root.screen.name : "";
++        if (root.extendedScreen !== "" && root.extendedScreen !== name)
++            ShellLayout.setFrameExtension("inlineKeyboard", root.extendedScreen, "bottom", 0);
++        root.extendedScreen = name;
++        if (name !== "")
++            ShellLayout.setFrameExtension("inlineKeyboard", name, "bottom", root.frameExtension);
++    }
++
++    onFrameExtensionChanged: updateFrameExtension()
++    onScreenChanged: updateFrameExtension()
++    Component.onDestruction: {
++        if (root.extendedScreen !== "" && typeof ShellLayout.setFrameExtension === "function")
++            ShellLayout.setFrameExtension("inlineKeyboard", root.extendedScreen, "bottom", 0);
++    }
+ 
+     KeyboardMetrics {
+         id: metrics
+@@ -216,6 +241,7 @@ PanelWindow {
+         screenW: root.availableWidth
+         screenH: root.screen ? root.screen.height : 1080
+         frameAttached: root.frameAttached
++        frameHosted: root.frameHosted
+         onResizeCommitRequested: root.resizeCommitRequested()
+         onResizeCloseRequested: root.resizeCloseRequested()
+         onResizeCancelRequested: root.resizeCancelRequested()
+diff --git a/QuickBar.qml b/QuickBar.qml
+index c7c72c5..f0a566b 100644
+--- a/QuickBar.qml
++++ b/QuickBar.qml
+@@ -277,7 +277,7 @@ Item {
+             radius: Theme.fullRadius(width, quickBar.cellH)
+             // 非编辑态普通动作不要底色（只图标）；编辑态给 surfaceContainer 方便拖；
+             // 激活态和右侧动作槽统一：surfaceContainerHigh 底 + primary 图标。
+-            color: controller.editing ? Theme.chipSurface : (isActive ? Theme.chipSurface : "transparent")
++            color: controller.editing ? Theme.chipSurface : (isActive ? controller.buttonFill : "transparent")
+             opacity: leaving ? 0 : (isDisabled ? 0.5 : 1)
+             z: leaving ? 0 : 1
+ 
+@@ -423,20 +423,32 @@ Item {
+             y: (quickBar.height - quickBar.btnW) / 2
+             width: quickBar.btnW
+             height: quickBar.btnW
+-            radius: Theme.fullRadius(width, height)
+-            color: (isConfirm || slotActive) ? Theme.primary : (controller.editing && isSlot ? (slotGhost ? Theme.cardSurface : Theme.chipSurface) : Theme.chipSurface)
++            radius: controller.barLook ? controller.keyRadius(width, height) : Theme.fullRadius(width, height)
++            color: (isConfirm || slotActive) ? Theme.primary : (controller.editing && isSlot ? (slotGhost ? Theme.cardSurface : Theme.chipSurface) : controller.buttonFill)
+             // 动作槽在编辑态高亮描边，表示可以拖东西进来替换。
+             // 非编辑态的激活态改用主色实心底，不需要描边
+             border.width: controller.editing && isSlot ? (controller.dragOverSlot ? Theme.outlineWidthFocused + 1 : Theme.outlineWidthFocused) : 0
+             border.color: Theme.primary
+             scale: controller.editing && isSlot && controller.dragOverSlot ? 1.12 : 1
+ 
++            // The outline of the bar's widgets, just outside the button (the editing highlight replaces it).
++            Rectangle {
++                anchors.fill: parent
++                anchors.margins: -controller.keyOutlineWidth
++                z: -1
++                visible: controller.keyOutlineWidth > 0 && parent.border.width === 0
++                radius: parent.radius + controller.keyOutlineWidth
++                color: "transparent"
++                border.width: controller.keyOutlineWidth
++                border.color: controller.keyOutlineColor
++            }
++
+             DRipple {
+                 id: qbRipple
+ 
+                 anchors.fill: parent
+                 // 快捷条的按钮是圆形，涟漪也要按圆形裁
+-                cornerRadius: parent.height / 2
++                cornerRadius: parent.radius
+             }
+ 
+             // 导航按钮（index 0）用字体图标；槽（index 1）用统一的 ActionIcon
+diff --git a/TouchpadSurface.qml b/TouchpadSurface.qml
+index 0548cef..82d7c70 100644
+--- a/TouchpadSurface.qml
++++ b/TouchpadSurface.qml
+@@ -129,7 +129,7 @@ Item {
+             radius: Theme.cornerRadius
+             // 和普通按键同色；透明度跟键盘的按键透明度设置，没后端时再压暗一档。
+             // 只乘底色不用整体 opacity：否则触点圆点和读数会一起被压暗
+-            color: Theme.withAlpha(Theme.chipSurface, root.keyOpacity * (root.backendUp ? 1 : Alpha.Dim))
++            color: Theme.withAlpha(root.controller ? root.controller.keyFill : Theme.chipSurface, (root.controller ? root.controller.keyFill.a : 1) * root.keyOpacity * (root.backendUp ? 1 : Alpha.Dim))
+             clip: true
+ 
+             onWidthChanged: root.reportGeometry()
+@@ -256,7 +256,7 @@ Item {
+                 radius: Theme.cornerRadius
+                 // 修饰键同色；按下时和键盘的锁定态一样用 primary 实心。
+                 // 透明度只乘底色（和键盘 Key 的 bg.opacity 等价），文字保持实色。
+-                color: Theme.withAlpha(leftArea.pressed ? Theme.primary : Theme.chipSurfaceNested, root.keyOpacity)
++                color: Theme.withAlpha(leftArea.pressed ? Theme.primary : (root.controller ? root.controller.keyFillSpecial : Theme.chipSurfaceNested), (leftArea.pressed || !root.controller ? 1 : root.controller.keyFillSpecial.a) * root.keyOpacity)
+ 
+                 StyledText {
+                     anchors.centerIn: parent
+@@ -288,7 +288,7 @@ Item {
+                 radius: Theme.cornerRadius
+                 // 修饰键同色；按下时和键盘的锁定态一样用 primary 实心。
+                 // 透明度只乘底色（和键盘 Key 的 bg.opacity 等价），文字保持实色。
+-                color: Theme.withAlpha(rightArea.pressed ? Theme.primary : Theme.chipSurfaceNested, root.keyOpacity)
++                color: Theme.withAlpha(rightArea.pressed ? Theme.primary : (root.controller ? root.controller.keyFillSpecial : Theme.chipSurfaceNested), (rightArea.pressed || !root.controller ? 1 : root.controller.keyFillSpecial.a) * root.keyOpacity)
+ 
+                 StyledText {
+                     anchors.centerIn: parent
+diff --git a/TransparencyPanel.qml b/TransparencyPanel.qml
+index e6a6cf8..8f32568 100644
+--- a/TransparencyPanel.qml
++++ b/TransparencyPanel.qml
+@@ -29,6 +29,14 @@ Item {
+                 keyH: root.controller.keyH
+                 gap: root.controller.gap
+                 keyOpacity: root.controller.keyOpacity
++                fill: root.controller.keyFill
++                fillSpecial: root.controller.keyFillSpecial
++                outlineWidth: root.controller.keyOutlineWidth
++                outlineColor: root.controller.keyOutlineColor
++                rippleColor: root.controller.keyRipple
++                cornerRadius: root.controller.keyRadius(width, root.controller.keyH)
++                fg: root.controller.fg
++                iconColor: root.controller.iconFg
+             }
+ 
+             Key {
+@@ -41,6 +49,14 @@ Item {
+                 keyH: root.controller.keyH
+                 gap: root.controller.gap
+                 keyOpacity: root.controller.keyOpacity
++                fill: root.controller.keyFill
++                fillSpecial: root.controller.keyFillSpecial
++                outlineWidth: root.controller.keyOutlineWidth
++                outlineColor: root.controller.keyOutlineColor
++                rippleColor: root.controller.keyRipple
++                cornerRadius: root.controller.keyRadius(width, root.controller.keyH)
++                fg: root.controller.fg
++                iconColor: root.controller.iconFg
+                 modifierState: 1
+             }
+ 
+@@ -54,12 +70,22 @@ Item {
+                 keyH: root.controller.keyH
+                 gap: root.controller.gap
+                 keyOpacity: root.controller.keyOpacity
++                fill: root.controller.keyFill
++                fillSpecial: root.controller.keyFillSpecial
++                outlineWidth: root.controller.keyOutlineWidth
++                outlineColor: root.controller.keyOutlineColor
++                rippleColor: root.controller.keyRipple
++                cornerRadius: root.controller.keyRadius(width, root.controller.keyH)
++                fg: root.controller.fg
++                iconColor: root.controller.iconFg
+                 modifierState: 2
+             }
+ 
+         }
+ 
+         OpacitySliderRow {
++            // Hosted by DMS's frame, the keyboard has no background of its own: DMS's frame opacity sets it.
++            visible: !root.controller.frameHosted
+             width: parent.width
+             keyH: root.controller.keyH
+             textColor: Theme.withAlpha(root.controller.fg, Alpha.Bright)
+diff --git a/VoiceBar.qml b/VoiceBar.qml
+index 4b5ab9a..172954b 100644
+--- a/VoiceBar.qml
++++ b/VoiceBar.qml
+@@ -12,6 +12,8 @@ Item {
+     property var controller: null
+     // daemon 上没有 keyH/pad 这些度量，由宿主把 KeyboardMetrics 传进来
+     property var metrics: null
++    // The card's button colour (KeyboardCard.buttonFill); the daemon, controller of the mini voice window, has none.
++    readonly property color buttonFill: controller && controller.buttonFill !== undefined ? controller.buttonFill : Theme.chipSurface
+     property real dragOriginX: 0
+     property real dragOriginY: 0
+     // 正在识别到的文字。vinput 录音时只 setPreedit、从不设候选，所以这里读的是预编辑字符串。
+@@ -68,7 +70,7 @@ Item {
+         iconName: voiceBar.controller.voiceMinimal ? "expand_content" : "collapse_content"
+         iconSize: voiceBar.icon
+         iconColor: Theme.surfaceText
+-        backgroundColor: Theme.chipSurface
++        backgroundColor: voiceBar.buttonFill
+         stateColor: Theme.surfaceText
+         tooltipText: voiceBar.controller.tooltips ? (voiceBar.controller.voiceMinimal ? I18n.trFor("inlineKeyboard", "Expand") : I18n.trFor("inlineKeyboard", "Minimize")) : ""
+ 
+@@ -161,7 +163,7 @@ Item {
+         iconName: discarding ? "delete" : "backspace"
+         iconSize: voiceBar.icon
+         iconColor: Theme.withAlpha(Theme.surfaceText, Alpha.Strong)
+-        backgroundColor: delRepeat.running ? Theme.withAlpha(Theme.primary, Alpha.StateLayer) : Theme.chipSurface
++        backgroundColor: delRepeat.running ? Theme.withAlpha(Theme.primary, Alpha.StateLayer) : voiceBar.buttonFill
+         stateColor: Theme.primary
+         tooltipText: voiceBar.controller.tooltips ? (discarding ? I18n.trFor("inlineKeyboard", "Discard recording") : I18n.trFor("inlineKeyboard", "Delete")) : ""
+ 
+@@ -222,7 +224,7 @@ Item {
+         iconSize: voiceBar.icon
+         iconColor: voiceBar.controller.voiceActive ? Theme.onPrimary : Theme.withAlpha(Theme.surfaceText, Alpha.Strong)
+         // 激活态用主色实心，和固定框同一套
+-        backgroundColor: voiceBar.controller.voiceActive ? Theme.primary : Theme.chipSurface
++        backgroundColor: voiceBar.controller.voiceActive ? Theme.primary : voiceBar.buttonFill
+         stateColor: voiceBar.controller.voiceActive ? Theme.onPrimary : Theme.surfaceText
+         tooltipText: voiceBar.controller.tooltips ? (voiceBar.controller.voiceActive ? I18n.trFor("inlineKeyboard", "Stop recording") : I18n.trFor("inlineKeyboard", "Start recording")) : ""
+ 
