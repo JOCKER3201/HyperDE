@@ -1,0 +1,89 @@
+Lay the docked keyboard out for its window and fit it to DMS's frame.
+
+Anchored to both sides, the docked window gets the width the compositor
+leaves between the screen's edges, DMS's frame and a dock, but the keys were
+laid out for the whole screen, so the outer ones were cut off whenever
+something took a side. They are now laid out for the window's width.
+
+When DMS's frame runs along the bottom edge of the keyboard's screen, the
+docked card takes the frame's colour (with the background opacity setting
+applied) and rounding and drops its outline, so the frame looks as if it grew
+up around the keys: filling the width, the card's bottom corners follow the
+frame's inner corners; narrower, it stands flat on the frame.
+
+diff --git a/KeyboardCard.qml b/KeyboardCard.qml
+index bbb960d..7807971 100644
+--- a/KeyboardCard.qml
++++ b/KeyboardCard.qml
+@@ -217,6 +217,10 @@ Rectangle {
+     property real screenW: 1920
+     property real screenH: 1080
+     property bool dockFill: true
++    // Docked on DMS's frame (KeyboardWindow.frameAttached): the frame's colour and rounding, no outline. Filling the width,
++    // the bottom corners follow the frame's inner corners; a narrower card stands flat on the frame.
++    property bool frameAttached: false
++    readonly property color frameColor: Theme.frameSurfaceColor
+     // 候选列表页的数据源：真实全量候选优先；调试注入的 {i,t} 兜底
+     property var debugCandModel: []
+     // addon 推的顶部候选也是纯字符串数组，同样要缓存成 {i,t}，否则 candListModel 每次求值都要 map 一遍（18 个对象/次）。
+@@ -1036,10 +1040,12 @@ Rectangle {
+     width: unit * root.layoutModule.rowUnits + gap * (root.layoutModule.rowUnits - 1) + pad * 2
+     // 和 Column 的结构逐项对齐，一项都不能少：这里也必须用同一个表达式，否则 Column 内容比卡片高、最后一项被挤出去。
+     height: pad + Math.max(quickH, candH) + gap + layoutRowCount * keyH + Math.max(0, layoutRowCount - 1) * gap + handleH
+-    radius: Theme.windowRadius
++    radius: root.frameAttached ? Theme.frameRadius : Theme.windowRadius
++    bottomLeftRadius: root.frameAttached && !root.dockFill ? 0 : radius
++    bottomRightRadius: root.frameAttached && !root.dockFill ? 0 : radius
+     // 卡片底跟 DMS 设置页同色（hostSurface），透明度仍由插件设置控制
+-    color: Theme.withAlpha(Theme.hostSurface, bgOpacity)
+-    border.width: root.borderWidth
++    color: root.frameAttached ? Qt.rgba(root.frameColor.r, root.frameColor.g, root.frameColor.b, root.frameColor.a * bgOpacity) : Theme.withAlpha(Theme.hostSurface, bgOpacity)
++    border.width: root.frameAttached ? 0 : root.borderWidth
+     // 边框跟背景一起淡出，否则背景调透明后还留一圈实色描边
+     border.color: Theme.withAlpha(Theme.primary, bgOpacity)
+ 
+diff --git a/KeyboardWindow.qml b/KeyboardWindow.qml
+index fb0a84b..6ef2284 100644
+--- a/KeyboardWindow.qml
++++ b/KeyboardWindow.qml
+@@ -135,7 +135,7 @@ PanelWindow {
+     // 用 saveH 的原始 kbHeight 会多留 pad+gap，下面的窗口被无谓地推远一截。
+     exclusiveZone: (keyboardVisible && avoidWindows) ? Math.ceil(metrics.cardHeight) : 0
+     // 只包住键盘本体：铺满整屏会让 exclusiveZone 失效（避让和全屏不可兼得）
+-    implicitWidth: metrics.screenW
++    implicitWidth: root.screen ? root.screen.width : 1280
+     implicitHeight: metrics.cardHeight + preeditReserve
+     WlrLayershell.namespace: "dms:plugins:inlineKeyboard"
+     // Overlay：要盖住 DMS 的 Top 层面板（launcher / 设置页）才能在里面打字
+@@ -143,6 +143,11 @@ PanelWindow {
+     // 键盘自己不发按键（由 ydotool 注入），绝不能抢焦点
+     WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+     Component.onCompleted: cardRef = card
++    // Anchored to both sides, the window gets the width the compositor leaves between the frame, a dock and the screen's
++    // edges; the keys are laid out for that width, not the screen's, or the outer ones end up cut off.
++    readonly property real availableWidth: root.width > 0 ? root.width : (root.screen ? root.screen.width : 1280)
++    // Resting on DMS's frame, the keyboard takes the frame's colour and rounding, as if the frame grew up around it.
++    readonly property bool frameAttached: SettingsData.frameEnabled && !!root.screen && ShellLayout.frameReservation(root.screen, "bottom") > 0
+ 
+     KeyboardMetrics {
+         id: metrics
+@@ -151,7 +156,7 @@ PanelWindow {
+         kbWidth: root.kbWidth
+         kbHeight: root.kbHeight
+         showCandBar: root.showCandBar
+-        screenW: root.screen ? root.screen.width : 1280
++        screenW: root.availableWidth
+         screenH: root.screen ? root.screen.height : 800
+         // 停靠模式贴屏幕两侧；关掉「铺满」时回到名义宽度并居中
+         fillWidth: root.dockFill
+@@ -208,8 +213,9 @@ PanelWindow {
+         resizeH: root.resizeH
+         baseKbWidth: root.baseKbWidth
+         baseKbHeight: root.baseKbHeight
+-        screenW: root.screen ? root.screen.width : 1920
++        screenW: root.availableWidth
+         screenH: root.screen ? root.screen.height : 1080
++        frameAttached: root.frameAttached
+         onResizeCommitRequested: root.resizeCommitRequested()
+         onResizeCloseRequested: root.resizeCloseRequested()
+         onResizeCancelRequested: root.resizeCancelRequested()

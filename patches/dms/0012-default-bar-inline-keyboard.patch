@@ -1,0 +1,22 @@
+Put the inline keyboard's button at the end of the default top bar.
+
+The bar of a fresh profile (patches/dms/0006) gets the button of the public
+inlineKeyboard plugin (an on-screen keyboard) after the control center button.
+Without the plugin installed DMS leaves it out; with it, the plugin decides
+when the button shows.
+
+diff --git a/quickshell/Common/settings/SettingsSpec.js b/quickshell/Common/settings/SettingsSpec.js
+index b2ef5a41d..05fd40403 100644
+--- a/quickshell/Common/settings/SettingsSpec.js
++++ b/quickshell/Common/settings/SettingsSpec.js
+@@ -2227,6 +2227,10 @@ var DEFAULT_OVERRIDES = {
+                     "id": "controlCenterButton",
+                     "enabled": true,
+                     "showMicPercent": true
++                },
++                {
++                    "id": "inlineKeyboard",
++                    "enabled": true
+                 }
+             ],
+             "spacing": 4,

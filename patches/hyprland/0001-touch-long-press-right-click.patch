@@ -1,0 +1,251 @@
+Turn a finger resting on a touchscreen into a right click.
+
+With input:touchdevice:long_press_right_click set, a single finger that rests
+on a surface for input:touchdevice:long_press_time milliseconds (default 500)
+without moving more than a few pixels right-clicks there. The client's touch
+sequence is cancelled, so it sees neither a tap nor a drag when the finger
+lifts; the cursor moves under the finger (and stays hidden, as after any
+touch), and a right button press and release follow through the usual pointer
+path, so binds, focus and popup grabs treat them like a mouse's. A second
+finger, a move, a lift, a drag and drop or a locked session stop it. The
+option is off by default.
+
+wl_touch.cancel ends every touch point of the client, so
+CSeatManager::sendTouchCancel (unused until now) also drops the seat's touch
+focus and count, which would otherwise wait for an up that never comes.
+
+diff --git a/src/config/values/ConfigValues.cpp b/src/config/values/ConfigValues.cpp
+index deabc8a..de08a2a 100644
+--- a/src/config/values/ConfigValues.cpp
++++ b/src/config/values/ConfigValues.cpp
+@@ -431,6 +431,8 @@ std::vector<SP<IValue>> Values::getConfigValues() {
+         MS<Int>("input:touchdevice:transform", "Transform the input from touchdevices.", 0, {.min = 0, .max = 6, .refresh = Supplementary::REFRESH_INPUT_DEVICES}),
+         MS<String>("input:touchdevice:output", "The monitor to bind touch devices.", "[[Auto]]", {.refresh = Supplementary::REFRESH_INPUT_DEVICES}),
+         MS<Bool>("input:touchdevice:enabled", "Whether input is enabled for touch devices.", true, {.refresh = Supplementary::REFRESH_INPUT_DEVICES}),
++        MS<Bool>("input:touchdevice:long_press_right_click", "A single finger held still on a touch device right-clicks where it rests.", false),
++        MS<Int>("input:touchdevice:long_press_time", "How long, in ms, the finger has to rest for long_press_right_click.", 500, {.min = 100, .max = 5000}),
+ 
+         /*
+          * input:virtualkeyboard:
+diff --git a/src/managers/SeatManager.cpp b/src/managers/SeatManager.cpp
+index 8e91638..d225762 100644
+--- a/src/managers/SeatManager.cpp
++++ b/src/managers/SeatManager.cpp
+@@ -606,6 +606,13 @@ void CSeatManager::sendTouchCancel() {
+             t->sendCancel();
+         }
+     }
++
++    // A cancel ends every touch point of the client, so none of them gets an up, not even from a surface destroyed later.
++    m_listeners.touchSurfaceDestroy.reset();
++    m_state.touchFocusResource.reset();
++    m_state.touchFocus.reset();
++    m_touchLocks = 0;
++    m_events.touchFocusChange.emit();
+ }
+ 
+ void CSeatManager::sendTouchShape(int32_t id, const Vector2D& shape) {
+diff --git a/src/managers/input/InputManager.cpp b/src/managers/input/InputManager.cpp
+index b39f439..d435c6e 100644
+--- a/src/managers/input/InputManager.cpp
++++ b/src/managers/input/InputManager.cpp
+@@ -1,4 +1,5 @@
+ #include "InputManager.hpp"
++#include "../eventLoop/EventLoopManager.hpp"
+ #include "../../desktop/view/window/WindowPresentation.hpp"
+ #include "../../Compositor.hpp"
+ #include <aquamarine/output/Output.hpp>
+@@ -125,6 +126,9 @@ CInputManager::~CInputManager() {
+     m_tabletPads.clear();
+     m_idleInhibitors.clear();
+     m_switches.clear();
++
++    if (m_touchLongPressTimer && g_pEventLoopManager)
++        g_pEventLoopManager->removeTimer(m_touchLongPressTimer);
+ }
+ 
+ void CInputManager::onMouseMoved(IPointer::SMotionEvent e) {
+diff --git a/src/managers/input/InputManager.hpp b/src/managers/input/InputManager.hpp
+index 225e286..b30e3e5 100644
+--- a/src/managers/input/InputManager.hpp
++++ b/src/managers/input/InputManager.hpp
+@@ -21,6 +21,7 @@ class CIdleInhibitor;
+ class CVirtualKeyboardV1Resource;
+ class CVirtualPointerV1Resource;
+ class IKeyboard;
++class CEventLoopTimer;
+ 
+ AQUAMARINE_FORWARD(IPointer);
+ AQUAMARINE_FORWARD(IKeyboard);
+@@ -70,8 +71,17 @@ struct STouchData {
+         CHyprSignalListener deviceDestroy;
+     };
+ 
++    // A single finger resting where it went down, which turns into a right click (input:touchdevice:long_press_right_click).
++    struct SLongPress {
++        WP<ITouch> device;
++        int32_t    id = 0;
++        Vector2D   origin;
++    };
++
+     std::optional<SWorkspaceSwipe> workspaceSwipe;
+     std::vector<SConsumedTouch>    consumedTouches;
++    std::vector<SConsumedTouch>    heldTouches;
++    std::optional<SLongPress>      longPress;
+ 
+     WP<SSessionLockSurface>        touchFocusLockSurface;
+     PHLWINDOWREF                   touchFocusWindow;
+@@ -274,6 +284,11 @@ class CInputManager {
+     void               mouseMoveUnified(uint32_t, bool refocus = false, bool mouse = false, std::optional<Vector2D> overridePos = std::nullopt, bool pointerOnly = false);
+     void               recheckMouseWarpOnMouseInput();
+ 
++    SP<CEventLoopTimer> m_touchLongPressTimer;
++    void                startTouchLongPress(SP<ITouch> device, int32_t id, const Vector2D& origin);
++    void                cancelTouchLongPress();
++    void                onTouchLongPress();
++
+     SP<CTabletTool>    ensureTabletToolPresent(SP<Aquamarine::ITabletTool>);
+ 
+     void               applyConfigToKeyboard(SP<IKeyboard>);
+diff --git a/src/managers/input/Touch.cpp b/src/managers/input/Touch.cpp
+index 92c1fe9..94f14e2 100644
+--- a/src/managers/input/Touch.cpp
++++ b/src/managers/input/Touch.cpp
+@@ -11,9 +11,17 @@
+ #include "../../event/EventBus.hpp"
+ #include "../SeatManager.hpp"
+ #include "../../protocols/core/DataDevice.hpp"
++#include "../../pointer/PointerManager.hpp"
++#include "../../helpers/time/Time.hpp"
++#include "../eventLoop/EventLoopManager.hpp"
+ #include "debug/log/Logger.hpp"
+ #include "UnifiedWorkspaceSwipeGesture.hpp"
+ 
++#include <linux/input-event-codes.h>
++
++// How far, in logical pixels, a resting finger may wander before it counts as moving and no long press comes of it.
++static constexpr double LONG_PRESS_SLOP = 10;
++
+ void CInputManager::onTouchDown(ITouch::SDownEvent e) {
+     m_lastInputTouch = true;
+ 
+@@ -35,6 +43,15 @@ void CInputManager::onTouchDown(ITouch::SDownEvent e) {
+ 
+     std::erase_if(m_touchData.consumedTouches, [](const auto& touch) { return touch.device.expired(); });
+ 
++    std::erase_if(m_touchData.heldTouches, [](const auto& touch) { return touch.device.expired(); });
++    m_touchData.heldTouches.emplace_back(STouchData::SConsumedTouch{
++        .device = e.device,
++        .id     = e.touchID,
++    });
++
++    // A second finger makes it a gesture, not a long press.
++    cancelTouchLongPress();
++
+     // Keep every suppressed finger consumed through its up or hardware cancel, even if the swipe is cancelled internally.
+     if (m_touchData.workspaceSwipe || !m_touchData.consumedTouches.empty() || g_pUnifiedWorkspaceSwipe->isGestureInProgress()) {
+         if (std::ranges::none_of(m_touchData.consumedTouches, [&e](const auto& touch) { return touch.device == e.device && touch.id == e.touchID; }))
+@@ -150,11 +167,18 @@ void CInputManager::onTouchDown(ITouch::SDownEvent e) {
+         return; // oops, nothing found.
+ 
+     g_pSeatManager->sendTouchDown(m_touchData.touchFocusSurface.lock(), e.timeMs, e.touchID, local);
++
++    if (!m_touchData.touchFocusLockSurface && m_touchData.heldTouches.size() == 1)
++        startTouchLongPress(e.device, e.touchID, TOUCH_COORDS);
+ }
+ 
+ void CInputManager::onTouchUp(ITouch::SUpEvent e, SP<ITouch> device) {
+     m_lastInputTouch = true;
+ 
++    std::erase_if(m_touchData.heldTouches, [&e, &device](const auto& touch) { return touch.device == device && touch.id == e.touchID; });
++    if (m_touchData.longPress && m_touchData.longPress->device == device && m_touchData.longPress->id == e.touchID)
++        cancelTouchLongPress();
++
+     Event::SCallbackInfo info;
+     Event::bus()->m_events.input.touch.up.emit(e, info);
+     const auto CONSUMED = std::erase_if(m_touchData.consumedTouches, [&e, &device](const auto& touch) { return touch.device == device && touch.id == e.touchID; });
+@@ -183,6 +207,10 @@ void CInputManager::onTouchCancel(ITouch::SCancelEvent e, SP<ITouch> device) {
+     if (!device)
+         return;
+ 
++    std::erase_if(m_touchData.heldTouches, [&e, &device](const auto& touch) { return touch.device == device && touch.id == e.touchID; });
++    if (m_touchData.longPress && m_touchData.longPress->device == device && m_touchData.longPress->id == e.touchID)
++        cancelTouchLongPress();
++
+     // Aquamarine forwards libinput's seat slot for cancel, so this terminates one contact, just like up.
+     std::erase_if(m_touchData.consumedTouches, [&e, &device](const auto& touch) { return touch.device == device && touch.id == e.touchID; });
+     if (!m_touchData.workspaceSwipe || m_touchData.workspaceSwipe->device != device || m_touchData.workspaceSwipe->id != e.touchID)
+@@ -207,6 +235,10 @@ void CInputManager::onTouchMove(ITouch::SMotionEvent e, SP<ITouch> device) {
+     if (PMONITOR)
+         m_touchData.lastTouchPos = PMONITOR->m_position + (e.pos * PMONITOR->m_size);
+ 
++    if (PMONITOR && m_touchData.longPress && m_touchData.longPress->device == device && m_touchData.longPress->id == e.touchID &&
++        m_touchData.lastTouchPos.distance(m_touchData.longPress->origin) > LONG_PRESS_SLOP)
++        cancelTouchLongPress();
++
+     Event::SCallbackInfo info;
+     Event::bus()->m_events.input.touch.motion.emit(e, info);
+     if (info.cancelled)
+@@ -256,3 +288,62 @@ void CInputManager::onTouchMove(ITouch::SMotionEvent e, SP<ITouch> device) {
+         g_pSeatManager->sendTouchMotion(e.timeMs, e.touchID, LOCAL);
+     }
+ }
++
++void CInputManager::startTouchLongPress(SP<ITouch> device, int32_t id, const Vector2D& origin) {
++    static auto PLONGPRESS     = CConfigValue<Config::INTEGER>("input:touchdevice:long_press_right_click");
++    static auto PLONGPRESSTIME = CConfigValue<Config::INTEGER>("input:touchdevice:long_press_time");
++
++    if (!*PLONGPRESS)
++        return;
++
++    if (!m_touchLongPressTimer) {
++        m_touchLongPressTimer = makeShared<CEventLoopTimer>(std::nullopt, [this](SP<CEventLoopTimer>, void*) { onTouchLongPress(); }, nullptr);
++        g_pEventLoopManager->addTimer(m_touchLongPressTimer);
++    }
++
++    m_touchData.longPress = STouchData::SLongPress{
++        .device = device,
++        .id     = id,
++        .origin = origin,
++    };
++    m_touchLongPressTimer->updateTimeout(std::chrono::milliseconds(*PLONGPRESSTIME));
++}
++
++void CInputManager::cancelTouchLongPress() {
++    if (!m_touchData.longPress)
++        return;
++
++    m_touchData.longPress.reset();
++    if (m_touchLongPressTimer)
++        m_touchLongPressTimer->updateTimeout(std::nullopt);
++}
++
++void CInputManager::onTouchLongPress() {
++    if (!m_touchData.longPress)
++        return;
++
++    const auto PRESS = *m_touchData.longPress;
++    m_touchData.longPress.reset();
++
++    if (PRESS.device.expired() || m_touchData.touchFocusSurface.expired() || g_pSessionLockManager->isSessionLocked() || PROTO::data->dndActive())
++        return;
++
++    // The client must see neither a tap nor a drag when the finger lifts: its touch sequence ends here, and the rest of the
++    // finger's events go nowhere.
++    g_pSeatManager->sendTouchCancel();
++    m_touchData.consumedTouches.emplace_back(STouchData::SConsumedTouch{
++        .device = PRESS.device,
++        .id     = PRESS.id,
++    });
++
++    // The click lands where the finger rests, not where the mouse cursor was. The cursor stays hidden, as after any touch.
++    Pointer::mgr()->warpTo(PRESS.origin);
++    simulateMouseMovement();
++    g_pSeatManager->sendPointerFrame();
++
++    const auto NOW = sc<uint32_t>(Time::millis(Time::steadyNow()));
++    for (const auto STATE : {WL_POINTER_BUTTON_STATE_PRESSED, WL_POINTER_BUTTON_STATE_RELEASED}) {
++        onMouseButton({.timeMs = NOW, .button = BTN_RIGHT, .state = STATE}, nullptr);
++        g_pSeatManager->sendPointerFrame();
++    }
++}

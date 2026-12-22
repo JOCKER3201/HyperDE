@@ -116,6 +116,22 @@ hl.config({
 })
 
 
+---------------
+---- INPUT ----
+---------------
+
+-- A finger resting on a touchscreen for half a second right-clicks where it
+-- rests, so context menus open without a mouse (patches/hyprland/0001;
+-- long_press_time sets the wait in ms).
+hl.config({
+    input = {
+        touchdevice = {
+            long_press_right_click = true,
+        },
+    },
+})
+
+
 ---------------------
 ---- KEYBINDINGS ----
 ---------------------
@@ -153,6 +169,13 @@ hl.bind(mainMod .. " + Tab", hl.dsp.window.cycle_next({ next = false, tiled = tr
 -- `mpvbackground` window) this and `mpvbackground --kill` are the only ways to
 -- turn it off.
 hl.bind(mainMod .. " + O", hl.dsp.exec_cmd("mpvbackground --toggle"))
+
+-- Tablet mode: a convertible's tablet mode switch, whatever the device is called
+-- (patches/hyprland/0002), tells HyperDE, which passes it on to the desktop:
+-- DMS's on-screen keyboard shows its bar button only in tablet mode.
+-- `hyperde tablet on|off|auto` holds or releases it by hand.
+hl.bind("switch:on:tablet-mode", hl.dsp.exec_cmd("hyperde tablet switch-on"), { locked = true, description = "Enter tablet mode" })
+hl.bind("switch:off:tablet-mode", hl.dsp.exec_cmd("hyperde tablet switch-off"), { locked = true, description = "Leave tablet mode" })
 
 -- Switch workspaces with mainMod + [0-9] (workspace N of the CURRENT monitor)
 -- Move active window to a workspace with mainMod + SHIFT + [0-9]

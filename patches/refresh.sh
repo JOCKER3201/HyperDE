@@ -12,8 +12,9 @@
 #   refresh.sh abort    <component> [<worktree>]   remove the worktree
 #
 # <component> names a directory under patches/; its submodule has the same
-# path, except dux-qt-runtime (dms/dux-qt-runtime). The worktree defaults to
-# ../hyperde-<component>-patches next to this repository.
+# path, except dux-qt-runtime (dms/dux-qt-runtime). A DMS plugin's series is
+# patches/dms-plugins/<directory>. The worktree defaults to
+# ../hyperde-<component, with "/" as "-">-patches next to this repository.
 
 set -eu
 
@@ -34,7 +35,7 @@ case $component in
 	dux-qt-runtime) submodule=$repo/dms/dux-qt-runtime ;;
 	*) submodule=$repo/$component ;;
 esac
-worktree=${3:-$(dirname "$repo")/hyperde-$component-patches}
+worktree=${3:-$(dirname "$repo")/hyperde-$(printf '%s' "$component" | tr / -)-patches}
 
 # The worktree's private git directory holds the state: the base tree (base),
 # one tree per applied patch (trees), their names (applied) and a patch that

@@ -1,0 +1,39 @@
+Let tablet mode switches fire binds under one name, whichever device it is.
+
+A tablet mode switch is a different input device on every convertible
+(Intel Virtual Switches, Intel HID switches, a vendor's WMI device, ...), so a
+config cannot name it in advance. Besides its own name's binds, a switch that
+libinput reports as a tablet mode switch now also fires switch:tablet-mode,
+switch:on:tablet-mode and switch:off:tablet-mode.
+
+diff --git a/src/managers/input/InputManager.cpp b/src/managers/input/InputManager.cpp
+index d435c6e..09f2c65 100644
+--- a/src/managers/input/InputManager.cpp
++++ b/src/managers/input/InputManager.cpp
+@@ -64,6 +64,9 @@
+ #include <hyprutils/string/VarList.hpp>
+ #include <hyprutils/string/VarList2.hpp>
+ 
++// The name a tablet mode switch's binds answer to besides the device's own (switch:on:tablet-mode, ...).
++static const std::string TABLET_MODE_SWITCH = "tablet-mode";
++
+ using namespace Hyprutils::String;
+ 
+ CInputManager::CInputManager() {
+@@ -2174,6 +2177,16 @@ void CInputManager::newSwitch(SP<Aquamarine::ISwitch> pDevice) {
+             LOG(Log::DEBUG, "Switch {} turn off, triggering binds.", NAME);
+             Keybinds::mgr()->onSwitchOffEvent(NAME);
+         }
++
++        // Tablet mode switches go by many names, so their binds also answer to one name, whichever device it is.
++        if (event.type != Aquamarine::ISwitch::AQ_SWITCH_TYPE_TABLET_MODE)
++            return;
++
++        Keybinds::mgr()->onSwitchEvent(TABLET_MODE_SWITCH);
++        if (event.enable)
++            Keybinds::mgr()->onSwitchOnEvent(TABLET_MODE_SWITCH);
++        else
++            Keybinds::mgr()->onSwitchOffEvent(TABLET_MODE_SWITCH);
+     });
+ }
+ 

@@ -19,7 +19,7 @@ for experiments, and updating them cannot break HyperDE.
 | `hyprland` | the compositor, with `hyprctl` and `start-hyprland` |
 | `hyprutils`, `hyprlang`, `hyprcursor`, `hyprgraphics`, `aquamarine`, `hyprwire` | the libraries Hyprland links against |
 | `dms` | DankMaterialShell (upstream `dux-shell`), with its Qt runtime (`dux-qt-runtime`) and QML library (`dux-qml-common`) as nested submodules |
-| `dms-plugins/*` | the DMS plugins: keyboardShortcuts, orbitBluetooth, and dankKDEConnect and quickCapture from two repositories that hold several plugins |
+| `dms-plugins/*` | the DMS plugins: inlineKeyboard (an on-screen keyboard), keyboardShortcuts, orbitBluetooth, and dankKDEConnect and quickCapture from two repositories that hold several plugins |
 | `mpvbackground` | the video screensaver and wallpaper daemon and its settings app |
 
 `make components` writes the exact versions; the release tarball carries that
@@ -29,7 +29,8 @@ list, and `hyperde --version` shows it.
 
 `patches/<component>/*.patch` are applied in name order to a copy of the
 component's submodule before it is built (`patches/dux-qt-runtime` to the
-`dux-qt-runtime` directory of the patched DMS copy), so the submodules stay
+`dux-qt-runtime` directory of the patched DMS copy, `patches/dms-plugins/<directory>`
+to that plugin's copy), so the submodules stay
 clean copies of the upstream repositories. A patch file is a plain unified
 diff relative to the component's top directory, usually with a description
 above it.
@@ -73,15 +74,19 @@ Each prefix carries `share/licenses/` with the license texts of what it
 contains. Hyprland and its libraries find each other through their rpath,
 which lists the libraries' `lib` directories, so programs started from the
 session still use the system's libraries. Outside `/usr/lib/hyperde` there
-are only `/usr/bin/hyperde` (a link into HyperDE's prefix) and the session
-entry `/usr/share/wayland-sessions/hyperde.desktop`.
+are only `/usr/bin/hyperde` (a link into HyperDE's prefix), the session
+entry `/usr/share/wayland-sessions/hyperde.desktop` and the udev rule
+`/usr/lib/udev/rules.d/70-hyperde-uinput.rules`, which lets the user of the
+active local session create virtual input devices (for `ydotoold`, see below).
 
 ## The session
 
 `hyperde` starts Hyprland through `start-hyprland` (Hyprland's crash watchdog)
 with the session's config file and waits until the compositor answers on its
 IPC socket and reports its environment. Then it starts the services, by
-default `dms run` and `mpvbackground-daemon`, and looks after them:
+default `dms run`, `mpvbackground-daemon`, `ydotoold` (through which DMS's
+on-screen keyboard types) and, where iio-sensor-proxy is installed,
+`monitor-sensor --accel` (see "Tablet mode"), and looks after them:
 
 - a service that crashes (non-zero exit) is started again after a short pause,
   and given up on if it keeps crashing;
@@ -101,6 +106,7 @@ and mpvbackground first), and sets:
 | `DMS_SYSTEM_PLUGIN_DIR` | `/usr/lib/hyperde/dms-plugins/share/dms-plugins` (`patches/dms/0009`) |
 | `HYPERDE_ROOT` | `/usr/lib/hyperde` |
 | `HYPERDE_SOCKET` | the session's control socket |
+| `HYPERDE_TABLET_MODE_FILE` | the session's tablet mode, `1` or `0` (see "Tablet mode") |
 
 The bundled plugins are on from the start (`patches/dms/0011`): DMS loads
 every plugin from `DMS_SYSTEM_PLUGIN_DIR` until it is switched off in DMS's
@@ -184,6 +190,11 @@ require("dms.animations")
 Updating HyperDE updates `defaults` and `finish`; the user's own settings and
 DMS's files stay as they are.
 
+HyperDE's Hyprland can turn a finger resting on a touchscreen into a right
+click (`patches/hyprland/0001`, options `input.touchdevice.long_press_right_click`
+and `long_press_time`, off and 500 ms in Hyprland itself); `defaults` turns it
+on.
+
 ## HyperDE's own settings
 
 `~/.config/hyperde/config.toml` (optional, see `config.example.toml`):
@@ -193,7 +204,10 @@ DMS's files stay as they are.
   in `$HYPRLAND_CONFIG`.
 - `env_timeout`, `stop_timeout`: how long to wait for the environment report
   and for a service to end.
-- `[[service]]` tables: `name`, `command` and the restart limits.
+- `tablet_mode`: `auto` (default) follows a convertible's tablet mode switch,
+  `on` and `off` hold tablet mode.
+- `[[service]]` tables: `name`, `command`, the restart limits and `optional`
+  (a service whose program is not installed is left out instead of failing).
 
 Logs are in `~/.local/state/hyperde/`: `hyperde.log`, `hyprland.log` (what
 `start-hyprland` prints) and one log per service. The previous session's logs
@@ -210,6 +224,38 @@ hyperde ctl dms restart      # start, stop, restart, toggle or status
 
 HyperDE's base config binds SUPER+B to `hyperde ctl dms toggle` and
 SUPER+SHIFT+B to `hyperde ctl dms restart`.
+
+## Tablet mode
+
+The session keeps a tablet mode for the whole desktop and publishes it as `1`
+or `0` in the file `$HYPERDE_TABLET_MODE_FILE` names (replaced in one rename,
+so it can be watched). By default it follows a convertible's tablet mode
+switch: HyperDE's base config binds `switch:on:tablet-mode` and
+`switch:off:tablet-mode`, which HyperDE's Hyprland fires for any switch
+libinput reports as a tablet mode switch (`patches/hyprland/0002`), to
+`hyperde tablet switch-on` and `switch-off`.
+
+```sh
+hyperde tablet               # tablet mode, the setting and the switch
+hyperde tablet on            # hold tablet mode on (off: hold it off)
+hyperde tablet auto          # follow the switch again
+```
+
+DMS's on-screen keyboard (inlineKeyboard, `patches/dms-plugins/inlineKeyboard/0001`)
+shows its bar button only in tablet mode and closes when tablet mode ends.
+
+Some convertibles report their tablet mode switch only while the sensor hub's
+accelerometer is on, and Linux leaves it off unless a program asks for it.
+HyperDE's `accelerometer` service (`monitor-sensor --accel`, from
+iio-sensor-proxy) keeps it on for the whole session; without iio-sensor-proxy
+it is left out.
+
+Whether a convertible reports its switch also depends on the kernel. Intel's
+`intel-vbtn` creates "Intel Virtual Switches" at the first tablet mode
+event; `intel-hid` reports the switch only on machines whose firmware calls
+them convertible (DMI chassis type 31 or 32), unless the module option
+`intel_hid.enable_sw_tablet_mode=1` asks for it. Without a switch, `hyperde
+tablet on` and `off` set the mode by hand.
 
 ## The plain Hyprland session
 
@@ -236,7 +282,8 @@ Mesa GBM, libdrm, libinput, libseat, libdisplay-info, hwdata, Pango and Cairo,
 image libraries (JPEG, PNG, WebP, JPEG XL, GIF, HEIF, librsvg, libzip),
 PipeWire, PAM, polkit, libmpv, GTK 4 and libadwaita. DMS needs `matugen` at
 run time; some plugins need their own programs (for example quickCapture uses
-gpu-screen-recorder, wf-recorder, ImageMagick and tesseract).
+gpu-screen-recorder, wf-recorder, ImageMagick and tesseract, and inlineKeyboard
+types through ydotool).
 
 DMS's own Go tests read `DMS_CONFIG_DIR` and `HYPRLAND_CONFIG` once
 `patches/dms/0010` is applied; the patch makes them unset both, but run them
@@ -259,6 +306,9 @@ HyperDE is under the MIT license (`LICENSE`). A patch in
 license, a copy of which lies next to it: the DMS patches under the MIT
 license (`patches/dms/LICENSE`), the dux-qt-runtime patch under the GNU LGPL
 3.0 (`patches/dux-qt-runtime/LICENSE`, with the GNU GPL 3.0 it extends in
-`LICENSE-GPL`). The components are submodules under their own licenses.
+`LICENSE-GPL`), the inlineKeyboard patches under the GNU GPL 3.0
+(`patches/dms-plugins/inlineKeyboard/LICENSE`) and the Hyprland patches under
+Hyprland's BSD 3-Clause license (`patches/hyprland/LICENSE`). The components
+are submodules under their own licenses.
 
 Version 0.0.1.

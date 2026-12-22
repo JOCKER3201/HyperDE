@@ -1,0 +1,73 @@
+Show the bar button only in tablet mode in a HyperDE session.
+
+HyperDE publishes its tablet mode as 1 or 0 in the file HYPERDE_TABLET_MODE_FILE
+names. With that variable set, the daemon follows the file and shares the
+mode with the bar pills as the global variable tabletMode; a pill shows only
+in tablet mode, and the keyboard closes when tablet mode ends. Without the
+variable the plugin behaves as before.
+
+diff --git a/InlineKeyboardDaemon.qml b/InlineKeyboardDaemon.qml
+index 6808dec..8bd5322 100644
+--- a/InlineKeyboardDaemon.qml
++++ b/InlineKeyboardDaemon.qml
+@@ -21,6 +21,24 @@ PluginComponent {
+     // 状态在窗口销毁后仍保留
+     // 普通属性：绑定会被 globalVars 的变动重新求值，把 showKeyboard 里的赋值冲掉
+     property bool open: false
++    // A HyperDE session publishes its tablet mode as 1 or 0 in the file HYPERDE_TABLET_MODE_FILE names: there the bar
++    // button shows only in tablet mode, and the keyboard closes when tablet mode ends. Elsewhere nothing changes.
++    readonly property string tabletModeFile: Quickshell.env("HYPERDE_TABLET_MODE_FILE") || ""
++    property bool tabletMode: false
++    onTabletModeChanged: {
++        PluginService.setGlobalVar(root.pluginId, "tabletMode", root.tabletMode);
++        if (!root.tabletMode && root.keyboardVisible)
++            root.hideKeyboard();
++    }
++
++    FileView {
++        path: root.tabletModeFile
++        watchChanges: root.tabletModeFile !== ""
++        onFileChanged: reload()
++        onLoaded: root.tabletMode = text().trim() === "1"
++        onLoadFailed: root.tabletMode = false
++    }
++
+     // 触控板后端（可选的 uinput helper）是否可用。没后端时键盘照常用，
+     // 只是触控板页的手势区灰掉。真实探测（socket 握手）等 helper 落地再接，
+     // 现在先认环境变量，方便把界面先调出来。
+diff --git a/InlineKeyboardWidget.qml b/InlineKeyboardWidget.qml
+index dc9493e..6145763 100644
+--- a/InlineKeyboardWidget.qml
++++ b/InlineKeyboardWidget.qml
+@@ -1,4 +1,5 @@
+ import QtQuick
++import Quickshell
+ import qs.Common
+ import qs.DCommon.Widgets
+ import qs.Modules.Plugins
+@@ -14,6 +15,16 @@ PluginComponent {
+     property var popoutService: null
+ 
+     property bool keyboardOpen: PluginService.getGlobalVar(root.pluginId, "open", false)
++    // In a HyperDE session the pill shows only in tablet mode, which the daemon follows (HYPERDE_TABLET_MODE_FILE).
++    readonly property bool followsTabletMode: (Quickshell.env("HYPERDE_TABLET_MODE_FILE") || "") !== ""
++    property bool tabletMode: PluginService.getGlobalVar(root.pluginId, "tabletMode", false)
++    onTabletModeChanged: root.applyTabletMode()
++    Component.onCompleted: root.applyTabletMode()
++
++    function applyTabletMode() {
++        if (root.followsTabletMode)
++            root.setVisibilityOverride(root.tabletMode);
++    }
+ 
+     pillClickAction: () => {
+         PluginService.setGlobalVar(root.pluginId, "open", !root.keyboardOpen);
+@@ -24,6 +35,8 @@ PluginComponent {
+         function onGlobalVarChanged(pluginId, varName) {
+             if (pluginId === root.pluginId && varName === "open")
+                 root.keyboardOpen = PluginService.getGlobalVar(root.pluginId, "open", false);
++            if (pluginId === root.pluginId && varName === "tabletMode")
++                root.tabletMode = PluginService.getGlobalVar(root.pluginId, "tabletMode", false);
+ 
+         }
+ 

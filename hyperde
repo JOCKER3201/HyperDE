@@ -83,7 +83,18 @@ MAX_REQUEST = 1 << 20
 DEFAULT_SERVICES = [
     {"name": "dms", "command": ["dms", "run"]},
     {"name": "mpvbackground", "command": ["mpvbackground-daemon"], "restart_delay": 1},
+    # DMS's on-screen keyboard (the inlineKeyboard plugin) types through it.
+    {"name": "ydotoold", "command": ["ydotoold"]},
+    # Some convertibles report their tablet mode switch only while the sensor
+    # hub's accelerometer is on; monitor-sensor keeps it claimed through
+    # iio-sensor-proxy. Left out where iio-sensor-proxy is not installed.
+    {"name": "accelerometer", "command": ["monitor-sensor", "--accel"], "optional": True},
 ]
+
+# "auto" follows the tablet mode switch of a convertible (Hyprland's binds for
+# switch:on:tablet-mode and switch:off:tablet-mode report it); "on" and "off"
+# hold tablet mode whatever the switch says.
+TABLET_MODES = ("auto", "on", "off")
 
 log = logging.getLogger("hyperde")
 
@@ -102,6 +113,9 @@ class ServiceSpec:
     restart_delay: float = 2.0
     max_restarts: int = 5
     restart_window: float = 60.0
+    # An optional service whose program is not installed is left out
+    # ("unavailable") instead of failing.
+    optional: bool = False
 
 
 @dataclasses.dataclass
@@ -114,6 +128,7 @@ class Config:
     # How long the services wait for Hyprland's environment report before
     # they start with the session's own environment.
     env_timeout: float = 10.0
+    tablet_mode: str = "auto"
 
 
 def xdg_dir(variable, fallback):
@@ -341,7 +356,10 @@ def load_config(path=None):
             raise ConfigError(f"{where}: 'name' must be a plain non-empty name")
         if any(spec.name == name for spec in services):
             raise ConfigError(f"{where}: the name '{name}' is used twice")
-        spec = ServiceSpec(name=name, command=_command(table.get("command"), where))
+        optional = table.get("optional", False)
+        if not isinstance(optional, bool):
+            raise ConfigError(f"{where}: 'optional' must be true or false")
+        spec = ServiceSpec(name=name, command=_command(table.get("command"), where), optional=optional)
         for key, kind in (("restart_delay", (int, float)), ("max_restarts", int), ("restart_window", (int, float))):
             value = _require(table, key, kind, where)
             if value is not None:
@@ -356,7 +374,10 @@ def load_config(path=None):
         if value < 0:
             raise ConfigError(f"{path}: '{key}' must not be negative")
         timeouts[key] = float(value)
-    return Config(hyprland_config=hyprland_config, compositor=compositor, hyprctl=hyprctl, services=services, **timeouts)
+    tablet_mode = _require(data, "tablet_mode", str, str(path), "auto")
+    if tablet_mode not in TABLET_MODES:
+        raise ConfigError(f"{path}: 'tablet_mode' must be one of {', '.join(TABLET_MODES)}")
+    return Config(hyprland_config=hyprland_config, compositor=compositor, hyprctl=hyprctl, services=services, tablet_mode=tablet_mode, **timeouts)
 
 
 # --- the compositor instance -------------------------------------------------
@@ -451,6 +472,11 @@ class Service:
         return self.proc is not None
 
     def start(self, env):
+        if self.spec.optional and shutil.which(self.spec.command[0], path=env.get("PATH")) is None:
+            log.info("%s: %s is not installed; leaving the optional service out", self.spec.name, self.spec.command[0])
+            self.state = "unavailable"
+            self.wanted = False
+            return False
         try:
             with open(self.log_path, "ab", buffering=0) as logfile:
                 logfile.write(f"--- {time.strftime('%Y-%m-%d %H:%M:%S')} starting: {' '.join(self.spec.command)}\n".encode())
@@ -541,6 +567,12 @@ class Session:
         self.root = install_root()
         self.services = {spec.name: Service(spec, state_dir) for spec in config.services}
         self.socket_path = runtime_dir / "hyperde" / f"{os.getpid()}.sock"
+        # Tablet mode, published as 1 or 0 in this file (HYPERDE_TABLET_MODE_FILE)
+        # for whatever in the session follows it.
+        self.tablet_path = runtime_dir / "hyperde" / f"{os.getpid()}.tablet"
+        self.tablet_mode = config.tablet_mode
+        self.tablet_switch = False
+        self.tablet_published = None
         self.compositor = None
         self.instance = None
         self.instance_seen = 0.0
@@ -577,6 +609,7 @@ class Session:
             if variable:
                 env[variable] = str(settings_home() / name)
         env["HYPERDE_ROOT"] = str(self.root)
+        env["HYPERDE_TABLET_MODE_FILE"] = str(self.tablet_path)
         env.setdefault("XDG_CURRENT_DESKTOP", "Hyprland")
         env.setdefault("XDG_SESSION_DESKTOP", "Hyprland")
         env["XDG_SESSION_TYPE"] = "wayland"
@@ -597,7 +630,35 @@ class Session:
         env["WAYLAND_DISPLAY"] = self.instance.wayland_socket
         env["HYPRLAND_INSTANCE_SIGNATURE"] = self.instance.signature
         env["HYPERDE_SOCKET"] = str(self.socket_path)
+        env["HYPERDE_TABLET_MODE_FILE"] = str(self.tablet_path)
         return env
+
+    def tablet_state(self):
+        active = self.tablet_mode == "on" or (self.tablet_mode == "auto" and self.tablet_switch)
+        return {"mode": self.tablet_mode, "switch": self.tablet_switch, "active": active}
+
+    # The file is replaced in one rename, so a reader never sees it half written.
+    def publish_tablet_mode(self):
+        active = self.tablet_state()["active"]
+        if active == self.tablet_published:
+            return
+        staging = self.tablet_path.with_name(self.tablet_path.name + ".new")
+        staging.write_text("1\n" if active else "0\n")
+        os.replace(staging, self.tablet_path)
+        if self.tablet_published is not None:
+            log.info("tablet mode %s", "on" if active else "off")
+        self.tablet_published = active
+
+    def control_tablet(self, request):
+        value = request.get("tablet", "status")
+        if value in TABLET_MODES:
+            self.tablet_mode = value
+        elif value in ("switch-on", "switch-off"):
+            self.tablet_switch = value == "switch-on"
+        elif value != "status":
+            return {"ok": False, "error": f"unknown tablet request '{value}'"}
+        self.publish_tablet_mode()
+        return {"ok": True, "tablet": self.tablet_state()}
 
     def open_control_socket(self):
         self.socket_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -658,6 +719,8 @@ class Session:
             return {"ok": False, "error": "'action' and 'service' must be strings"}
         if action == "environment":
             return self.accept_environment(request)
+        if action == "tablet":
+            return self.control_tablet(request)
         if not name:
             if action != "status":
                 return {"ok": False, "error": "name a service"}
@@ -818,6 +881,7 @@ class Session:
             signal.signal(signum, self.on_signal)
         self.selector.register(wake_read, selectors.EVENT_READ, "wake")
         server = self.open_control_socket()
+        self.publish_tablet_mode()
         next_error_log = 0.0
         try:
             self.start_compositor()
@@ -851,10 +915,11 @@ class Session:
             self.stop_everything()
             self.selector.close()
             server.close()
-            try:
-                self.socket_path.unlink()
-            except FileNotFoundError:
-                pass
+            for path in (self.socket_path, self.tablet_path):
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
         status = self.compositor.returncode if self.compositor else 1
         return status if status >= 0 else 128 - status
 
@@ -936,6 +1001,25 @@ def run_ctl(args):
     return 0
 
 
+def run_tablet(args):
+    path = args.socket or os.environ.get("HYPERDE_SOCKET", "")
+    if not path:
+        print("hyperde: HYPERDE_SOCKET is not set; run this inside a HyperDE session or pass --socket", file=sys.stderr)
+        return 2
+    try:
+        reply = send_request(path, {"action": "tablet", "tablet": args.mode})
+    except (OSError, ValueError) as error:
+        print(f"hyperde: cannot reach the session at {path}: {error}", file=sys.stderr)
+        return 1
+    if not reply.get("ok"):
+        print(f"hyperde: {reply.get('error', 'request failed')}", file=sys.stderr)
+        return 1
+    state = reply.get("tablet", {})
+    switch = "on" if state.get("switch") else "off"
+    print(f"tablet mode: {'on' if state.get('active') else 'off'} (set to {state.get('mode')}, switch {switch})")
+    return 0
+
+
 def run_report_env(args):
     path = args.socket or os.environ.get("HYPERDE_SOCKET", "")
     signature = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
@@ -966,12 +1050,23 @@ def main(argv=None):
     ctl.add_argument("service", nargs="?", help="service name; without it, list all services")
     ctl.add_argument("action", nargs="?", choices=["start", "stop", "restart", "toggle", "status"], help="what to do (default: status)")
     ctl.add_argument("--socket", help="control socket (default: $HYPERDE_SOCKET)")
+    tablet = commands.add_parser("tablet", help="show or set the tablet mode of the running session")
+    tablet.add_argument(
+        "mode",
+        nargs="?",
+        default="status",
+        choices=["status", *TABLET_MODES, "switch-on", "switch-off"],
+        help="auto: follow the tablet mode switch; on, off: hold it; switch-on, switch-off: what Hyprland's switch binds report (default: status)",
+    )
+    tablet.add_argument("--socket", help="control socket (default: $HYPERDE_SOCKET)")
     report = commands.add_parser("report-env", help="hand the session Hyprland's environment (Hyprland runs it when the session asks)")
     report.add_argument("--socket", help="control socket (default: $HYPERDE_SOCKET)")
     args = parser.parse_args(argv)
     try:
         if args.command == "ctl":
             return run_ctl(args)
+        if args.command == "tablet":
+            return run_tablet(args)
         if args.command == "report-env":
             return run_report_env(args)
         return run_session(args)

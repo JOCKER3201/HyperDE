@@ -1,0 +1,5 @@
+# DMS's on-screen keyboard (the inlineKeyboard plugin) types through
+# ydotoold, which HyperDE runs as a service of the session: the user of the
+# active local session may create virtual input devices. KDE Connect and
+# Steam ship the same rule.
+KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"

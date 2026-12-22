@@ -24,6 +24,7 @@ VERSION := 0.0.1
 ROOT ?= /usr/lib/hyperde
 BINDIR ?= /usr/bin
 DATADIR ?= /usr/share
+UDEVRULESDIR ?= /usr/lib/udev/rules.d
 BUILD ?= $(CURDIR)/build
 STAGE ?= $(BUILD)/stage
 DESTDIR ?=
@@ -150,7 +151,8 @@ $(call done,hyprwire): $(call done,hyprutils)
 HYPRLAND_GIT_ENV = GIT_COMMIT_HASH='$(call component_field,hyprland,3)' GIT_TAG='$(call component_field,hyprland,2)'
 
 $(call done,hyprland): $(foreach lib,$(LIBS),$(call done,$(lib)))
-	$(call cmake_component,hyprland,-DNO_SYSTEMD=ON -Dglaze_DIR=/usr/share/glaze,,$(HYPRLAND_GIT_ENV))
+	$(call patched_copy,hyprland,hyprland)
+	$(call cmake_component,hyprland,-DNO_SYSTEMD=ON -Dglaze_DIR=/usr/share/glaze,$(BUILD)/src/hyprland,$(HYPRLAND_GIT_ENV))
 	@touch $@
 
 # DMS builds its Qt runtime (dux-qt-runtime, a submodule of DMS) and carries
@@ -182,6 +184,7 @@ $(call done,dms):
 # (patches/dms/0009).
 DMS_PLUGINS := \
 	dankKDEConnect:dms-plugins/avengemedia/DankKDEConnect \
+	inlineKeyboard:dms-plugins/inlineKeyboard \
 	keyboardShortcuts:dms-plugins/keyboardShortcuts \
 	orbitBluetooth:dms-plugins/orbitBluetooth \
 	quickCapture:dms-plugins/hthienloc/quickCapture
@@ -191,6 +194,10 @@ $(call done,dms-plugins):
 		id=$${entry%%:*}; dir=$${entry#*:}; dest=$(call staged,dms-plugins)/share/dms-plugins/$$id; \
 		if [ ! -f $$dir/plugin.json ]; then echo "$$dir has no plugin.json" >&2; exit 1; fi; \
 		rm -rf $$dest && mkdir -p $$dest && (cd $$dir && tar -cf - --exclude=.git .) | (cd $$dest && tar -xf -) || exit 1; \
+		for p in $(CURDIR)/patches/$$dir/*.patch; do \
+			[ -e "$$p" ] || continue; \
+			patch -s -p1 -V none -d $$dest < "$$p" || { echo "$$p does not apply" >&2; exit 1; }; \
+		done; \
 	done
 	@touch $@
 
@@ -223,7 +230,7 @@ LICENSES_dms := dms/LICENSE dms/dux-qt-runtime/LICENSE dms/dux-qml-common/LICENS
 	$(FONTS)/material-design-icons/LICENSE $(FONTS)/nerd-fonts/LICENSE $(FONTS)/dm-serif-display/OFL.txt \
 	$(FONTS)/gochi-hand/OFL.txt $(FONTS)/google-sans-flex/OFL.txt $(FONTS)/notable/OFL.txt
 LICENSES_dms-plugins := dms-plugins/orbitBluetooth/LICENSE dms-plugins/avengemedia/LICENSE dms-plugins/hthienloc/LICENSE \
-	dms-plugins/keyboardShortcuts/LICENSE
+	dms-plugins/keyboardShortcuts/LICENSE dms-plugins/inlineKeyboard/LICENSE
 LICENSES_mpvbackground := mpvbackground/LICENSE
 PREFIXES := $(LIBS) hyprland dms dms-plugins mpvbackground
 
@@ -250,7 +257,8 @@ install: all
 		mkdir -p $$d && install -m644 $$f $$d/ || exit 1; \
 	done;)
 	mkdir -p $(DESTDIR)$(HYPERDE_DIR)/bin $(DESTDIR)$(HYPERDE_DIR)/share/hyperde \
-		$(DESTDIR)$(HYPERDE_DIR)/share/licenses/hyperde $(DESTDIR)$(BINDIR) $(DESTDIR)$(DATADIR)/wayland-sessions
+		$(DESTDIR)$(HYPERDE_DIR)/share/licenses/hyperde $(DESTDIR)$(BINDIR) $(DESTDIR)$(DATADIR)/wayland-sessions \
+		$(DESTDIR)$(UDEVRULESDIR)
 	install -m644 LICENSE $(DESTDIR)$(HYPERDE_DIR)/share/licenses/hyperde/LICENSE
 	if [ -f $(COMPONENTS) ]; then \
 		awk '{ printf "%s %s (%s)\n", $$1, $$2, substr($$3, 1, 10) }' $(COMPONENTS) > $(DESTDIR)$(HYPERDE_DIR)/share/hyperde/components; \
@@ -261,6 +269,7 @@ install: all
 	rm -rf $(DESTDIR)$(HYPERDE_DIR)/share/hyperde/config
 	cp -R config $(DESTDIR)$(HYPERDE_DIR)/share/hyperde/config
 	install -m644 hyperde.desktop $(DESTDIR)$(DATADIR)/wayland-sessions/hyperde.desktop
+	install -m644 udev/70-hyperde-uinput.rules $(DESTDIR)$(UDEVRULESDIR)/70-hyperde-uinput.rules
 
 check:
 	$(PYTHON) -m unittest discover -s tests
@@ -280,7 +289,7 @@ dist: components
 	ln -s $(CURDIR) $(BUILD)/dist/$(DIST)
 	{ git -c core.quotePath=false ls-files --recurse-submodules; \
 	  printf '%s\n' Makefile hyperde hyperde.desktop config.example.toml README.md LICENSE .gitignore $(COMPONENTS); \
-	  find config patches tests -type f ! -path '*/__pycache__/*'; } | sort -u | sed 's|^|$(DIST)/|' > $(BUILD)/dist/files
+	  find config patches tests udev -type f ! -path '*/__pycache__/*'; } | sort -u | sed 's|^|$(DIST)/|' > $(BUILD)/dist/files
 	cd $(BUILD)/dist && tar -czf ../$(DIST).tar.gz -T files
 	rm -rf $(BUILD)/dist
 	@echo "$(BUILD)/$(DIST).tar.gz"

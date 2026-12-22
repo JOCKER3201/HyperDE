@@ -50,3 +50,7 @@
 	path = mpvbackground
 	url = ../mpvbackground
 	branch = master
+[submodule "dms-plugins/inlineKeyboard"]
+	path = dms-plugins/inlineKeyboard
+	url = https://github.com/LilFishyChan/dms-inline-keyboard
+	shallow = true

@@ -137,34 +137,48 @@ class ConfigTests(unittest.TestCase):
         config = hyperde.load_config(self.dir / "missing.toml")
         self.assertEqual(config.hyprland_config, self.dir / "hyperde" / "hyprland" / "hyprland.lua")
         self.assertEqual(config.compositor, ["start-hyprland", "--", "--config", str(self.dir / "hyperde" / "hyprland" / "hyprland.lua")])
-        self.assertEqual([(s.name, s.command) for s in config.services], [("dms", ["dms", "run"]), ("mpvbackground", ["mpvbackground-daemon"])])
-        self.assertEqual((config.stop_timeout, config.env_timeout), (5.0, 10.0))
+        self.assertEqual(
+            [(s.name, s.command) for s in config.services],
+            [
+                ("dms", ["dms", "run"]),
+                ("mpvbackground", ["mpvbackground-daemon"]),
+                ("ydotoold", ["ydotoold"]),
+                ("accelerometer", ["monitor-sensor", "--accel"]),
+            ],
+        )
+        self.assertEqual([s.name for s in config.services if s.optional], ["accelerometer"])
+        self.assertEqual((config.stop_timeout, config.env_timeout, config.tablet_mode), (5.0, 10.0, "auto"))
 
     def test_file_overrides(self):
         config = hyperde.load_config(self.write("""
             hyprland_config = "~/elsewhere/hyprland.lua"
             stop_timeout = 3
             env_timeout = 0.5
+            tablet_mode = "on"
             [[service]]
             name = "shell"
             command = ["shell", "--flag"]
             restart_delay = 0.5
             max_restarts = 1
+            optional = true
         """))
         self.assertEqual(config.hyprland_config, self.dir / "elsewhere" / "hyprland.lua")
         self.assertIn(str(self.dir / "elsewhere" / "hyprland.lua"), config.compositor)
-        self.assertEqual((config.stop_timeout, config.env_timeout), (3.0, 0.5))
+        self.assertEqual((config.stop_timeout, config.env_timeout, config.tablet_mode), (3.0, 0.5, "on"))
         (service,) = config.services
-        self.assertEqual((service.name, service.command, service.restart_delay, service.max_restarts), ("shell", ["shell", "--flag"], 0.5, 1))
+        self.assertEqual((service.name, service.command, service.restart_delay, service.max_restarts, service.optional), ("shell", ["shell", "--flag"], 0.5, 1, True))
 
     def test_bad_files_are_rejected(self):
         cases = [
             'hyprland_config = 5',
             'env_timeout = -1',
+            'tablet_mode = "sideways"',
+            'tablet_mode = true',
             '[[service]]\nname = "a"\ncommand = "not a list"',
             '[[service]]\nname = "a"\ncommand = ["x"]\n[[service]]\nname = "a"\ncommand = ["y"]',
             '[[service]]\nname = "../a"\ncommand = ["x"]',
             '[[service]]\nname = "a"\ncommand = ["x"]\nmax_restarts = -1',
+            '[[service]]\nname = "a"\ncommand = ["x"]\noptional = "yes"',
             'this is not toml',
         ]
         for text in cases:
@@ -428,6 +442,54 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.proc.wait(15), 0)
         self.assertFalse(hyperde.process_alive(steady_pid))
         self.assertFalse(self.socket.exists())
+
+    def test_a_missing_optional_program_is_left_out(self):
+        out = self.start([
+            ("steady", ["sh", "-c", 'echo x >> "$OUT/steady"; exec sleep 1000'], []),
+            ("sensor", ["hyperde-test-no-such-program"], ["optional = true"]),
+            ("needed", ["hyperde-test-no-such-program"], []),
+        ])
+        wait_for(lambda: self.count(out / "steady") == 1, what="steady to start")
+        wait_for(lambda: self.states().get("needed") == "failed", what="the missing required program to fail")
+        self.assertEqual(self.states()["sensor"], "unavailable")
+        # Asked for again, it is checked again rather than retried in a loop.
+        self.assertEqual(self.ctl("sensor", "start")[0], 0)
+        wait_for(lambda: self.states().get("sensor") == "unavailable", what="sensor to be left out again")
+
+    def test_tablet_mode_follows_the_switch_unless_held(self):
+        out = self.start([("steady", ["sh", "-c", 'echo "$HYPERDE_TABLET_MODE_FILE" >> "$OUT/steady"; exec sleep 1000'], [])])
+        path = self.runtime / "hyperde" / f"{self.proc.pid}.tablet"
+        # Published before Hyprland starts, so the desktop finds it from the first moment.
+        wait_for(path.exists, what="the tablet mode file")
+        self.assertEqual(path.read_text(), "0\n")
+        wait_for(lambda: self.count(out / "steady") == 1, what="steady to start")
+        self.assertEqual(self.lines(out / "steady")[0], [str(path)])
+
+        def tablet(*args):
+            result = subprocess.run([sys.executable, str(SCRIPT), "tablet", "--socket", str(self.socket), *args], capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return result.stdout.strip()
+
+        steps = [
+            ("switch-on", "1\n", "tablet mode: on (set to auto, switch on)"),
+            ("off", "0\n", "tablet mode: off (set to off, switch on)"),
+            ("auto", "1\n", "tablet mode: on (set to auto, switch on)"),
+            ("switch-off", "0\n", "tablet mode: off (set to auto, switch off)"),
+            ("on", "1\n", "tablet mode: on (set to on, switch off)"),
+            ("status", "1\n", "tablet mode: on (set to on, switch off)"),
+        ]
+        for request, content, status in steps:
+            with self.subTest(request=request):
+                self.assertEqual(tablet(request), status)
+                self.assertEqual(path.read_text(), content)
+
+        reply = hyperde.send_request(str(self.socket), {"action": "tablet", "tablet": "sideways"})
+        self.assertFalse(reply["ok"])
+        self.assertEqual(path.read_text(), "1\n")
+
+        os.kill(self.fake_hyprland_pid(), signal.SIGTERM)
+        self.assertEqual(self.proc.wait(15), 0)
+        self.assertFalse(path.exists())
 
     def test_services_start_without_a_report_and_restart_when_it_comes(self):
         out = self.start([("steady", ["sh", "-c", REPORT_LINE + "; exec sleep 1000"], [])], report=False, extra=["env_timeout = 0.5"])
