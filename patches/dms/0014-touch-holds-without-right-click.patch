@@ -1,0 +1,239 @@
+Keep the compositor from turning DMS's own touch holds into right-clicks.
+
+HyperDE's Hyprland turns a finger resting for half a second into a
+right-click (patches/hyprland/0001). Elements of DMS that hold of their own
+then lost the hold half a second in, as the compositor cancelled the touch
+and right-clicked: the power buttons that confirm with a hold, control
+center tiles that expand, the options of editable grid slots and the edit
+chrome, notification shortcut slots, island activities, tiles lifted out of
+a dock folder, clipboard entries dragged out of the list and the seekbar's
+hold.
+
+A finger landing on such an element now asks the compositor to leave the
+touch alone (CompositorService.keepTouchHold, hl.dsp.cancel_long_press from
+patches/hyprland/0003; on a Hyprland without it the request does nothing).
+DTouchHold, laid over an element, watches for that finger passively and
+leaves the touch to the element; the seekbar asks when its hold starts.
+Everything else in DMS still opens its right-click menu on a long press: the
+tray, the bar's widgets, dock icons, the launcher.
+
+Suspend and hibernate, held with a finger, act as soon as the hold is done.
+They wait for the release only for a mouse button or a key, whose coming up
+would wake the machine again; a touchscreen is rarely a wakeup source.
+
+diff --git a/quickshell/Modals/Clipboard/ClipboardEntry.qml b/quickshell/Modals/Clipboard/ClipboardEntry.qml
+index 335e6fb6f..ea1778780 100644
+--- a/quickshell/Modals/Clipboard/ClipboardEntry.qml
++++ b/quickshell/Modals/Clipboard/ClipboardEntry.qml
+@@ -2,6 +2,7 @@ import QtQuick
+ import qs.Common
+ import qs.Services
+ import qs.DCommon.Widgets
++import qs.Widgets
+ 
+ DListItem {
+     id: root
+@@ -104,6 +105,8 @@ DListItem {
+         }
+     }
+ 
++    DTouchHold {}
++
+     Row {
+         id: actionButtons
+         anchors.right: parent.right
+diff --git a/quickshell/Modules/ControlCenter/Widgets/CcTile.qml b/quickshell/Modules/ControlCenter/Widgets/CcTile.qml
+index 511f2af51..f49152574 100644
+--- a/quickshell/Modules/ControlCenter/Widgets/CcTile.qml
++++ b/quickshell/Modules/ControlCenter/Widgets/CcTile.qml
+@@ -253,6 +253,8 @@ Item {
+                 wheelEvent.accepted = false;
+                 root.wheel(wheelEvent);
+             }
++
++            DTouchHold {}
+         }
+ 
+         FocusRing {
+diff --git a/quickshell/Modules/DIsland/Activities/IslandActivitySlots.qml b/quickshell/Modules/DIsland/Activities/IslandActivitySlots.qml
+index df5a5e1b7..924f0b170 100644
+--- a/quickshell/Modules/DIsland/Activities/IslandActivitySlots.qml
++++ b/quickshell/Modules/DIsland/Activities/IslandActivitySlots.qml
+@@ -140,6 +140,8 @@ Item {
+                         stable: true
+                         trackSize: false
+                     }
++
++                    DTouchHold {}
+                 }
+             }
+         }
+diff --git a/quickshell/Modules/Dock/DockFolderMenu.qml b/quickshell/Modules/Dock/DockFolderMenu.qml
+index ae8067e8d..0f0eb7a53 100644
+--- a/quickshell/Modules/Dock/DockFolderMenu.qml
++++ b/quickshell/Modules/Dock/DockFolderMenu.qml
+@@ -591,6 +591,8 @@ DockContextMenuBase {
+                 if (tile.dragSource)
+                     root.draggedMember = null;
+             }
++
++            Widgets.DTouchHold {}
+         }
+     }
+ }
+diff --git a/quickshell/Modules/Notifications/Center/NotificationShortcutSlot.qml b/quickshell/Modules/Notifications/Center/NotificationShortcutSlot.qml
+index 9c0581261..6b44af319 100644
+--- a/quickshell/Modules/Notifications/Center/NotificationShortcutSlot.qml
++++ b/quickshell/Modules/Notifications/Center/NotificationShortcutSlot.qml
+@@ -5,6 +5,7 @@ import QtQuick.Shapes
+ import qs.Common
+ import qs.DCommon.Widgets
+ import qs.Modules.Notifications
++import qs.Widgets
+ import "../NotificationShortcuts.js" as Shortcuts
+ 
+ DIconButton {
+@@ -61,6 +62,8 @@ DIconButton {
+         onTapped: root.editRequested()
+     }
+ 
++    DTouchHold {}
++
+     Loader {
+         anchors.fill: parent
+         active: root.empty
+diff --git a/quickshell/Modules/PowerMenu/PowerMenuContent.qml b/quickshell/Modules/PowerMenu/PowerMenuContent.qml
+index 269094726..40600a932 100644
+--- a/quickshell/Modules/PowerMenu/PowerMenuContent.qml
++++ b/quickshell/Modules/PowerMenu/PowerMenuContent.qml
+@@ -1,6 +1,7 @@
+ import QtQuick
+ import qs.Common
+ import qs.Services
++import qs.Widgets
+ import qs.DCommon.Session
+ 
+ FocusScope {
+@@ -62,11 +63,17 @@ FocusScope {
+         return action === "suspend" || action === "hibernate";
+     }
+ 
++    // A finger acts as soon as its hold is done: lifting it off a touchscreen, rarely a wakeup source, does not wake the
++    // machine the way a mouse button or key coming up does.
++    function waitsForRelease(action) {
++        return actionWakesOnRelease(action) && !touchHold.touched;
++    }
++
+     function startHold(action, actionIndex) {
+         if (committedAction !== "")
+             return;
+         if (!needsConfirmation || !actionNeedsConfirm(action)) {
+-            if (actionWakesOnRelease(action)) {
++            if (waitsForRelease(action)) {
+                 commitAction(action, actionIndex);
+                 return;
+             }
+@@ -100,7 +107,7 @@ FocusScope {
+             return;
+         }
+         holdTimer.stop();
+-        if (actionWakesOnRelease(holdAction)) {
++        if (waitsForRelease(holdAction)) {
+             commitAction(holdAction, holdActionIndex);
+             return;
+         }
+@@ -421,4 +428,8 @@ FocusScope {
+         onActionReleased: root.committedAction !== "" ? root.executeCommittedAction() : root.cancelHold()
+         onActionCanceled: root.cancelHold()
+     }
++
++    DTouchHold {
++        id: touchHold
++    }
+ }
+diff --git a/quickshell/Services/CompositorService.qml b/quickshell/Services/CompositorService.qml
+index 0175a01bb..48fa2aaaa 100644
+--- a/quickshell/Services/CompositorService.qml
++++ b/quickshell/Services/CompositorService.qml
+@@ -309,6 +309,14 @@ Singleton {
+         activateToplevel(toplevel);
+     }
+ 
++    // A finger landed on an element with a hold of its own. A compositor that turns a resting finger into a right-click
++    // (HyperDE's Hyprland) would otherwise cancel the touch half a second into the hold.
++    function keepTouchHold() {
++        if (!isHyprland)
++            return;
++        Hyprland.dispatch("hl.dsp.cancel_long_press and hl.dsp.cancel_long_press() or hl.dsp.no_op()");
++    }
++
+     function fetchRandrData() {
+         Proc.runCommand("randr", [Proc.dmsBin, "randr", "--json"], (output, exitCode) => {
+             if (exitCode === 0 && output) {
+diff --git a/quickshell/Widgets/DEditableGridSlot.qml b/quickshell/Widgets/DEditableGridSlot.qml
+index df0686db3..f9fda50ee 100644
+--- a/quickshell/Widgets/DEditableGridSlot.qml
++++ b/quickshell/Widgets/DEditableGridSlot.qml
+@@ -191,6 +191,8 @@ Item {
+             }
+             root.clicked();
+         }
++
++        DTouchHold {}
+     }
+ 
+     DragHandler {
+diff --git a/quickshell/Widgets/DGridEditChrome.qml b/quickshell/Widgets/DGridEditChrome.qml
+index 0e2cf58d1..d425d20a7 100644
+--- a/quickshell/Widgets/DGridEditChrome.qml
++++ b/quickshell/Widgets/DGridEditChrome.qml
+@@ -158,6 +158,9 @@ Item {
+             if (root.hasOptions)
+                 root.optionsRequested(removeButton);
+         }
++
++        DTouchHold {}
++
+         Shortcut {
+             sequences: ["Menu", "Shift+F10"]
+             enabled: root.hasOptions && removeButton.activeFocus && removeButton.enabled
+diff --git a/quickshell/Widgets/DSeekbar.qml b/quickshell/Widgets/DSeekbar.qml
+index 564c55452..86c591af3 100644
+--- a/quickshell/Widgets/DSeekbar.qml
++++ b/quickshell/Widgets/DSeekbar.qml
+@@ -185,6 +185,7 @@ Item {
+     }
+ 
+     function handleSeekPressed(mouse, width, mouseArea, holdTimer) {
++        CompositorService.keepTouchHold();
+         isSeeking = true;
+         isDraggingSeek = false;
+         mouseArea.pressX = mouse.x;
+diff --git a/quickshell/Widgets/DTouchHold.qml b/quickshell/Widgets/DTouchHold.qml
+new file mode 100644
+index 000000000..e56b985fe
+--- /dev/null
++++ b/quickshell/Widgets/DTouchHold.qml
+@@ -0,0 +1,22 @@
++import QtQuick
++import qs.Services
++
++// Laid over an element with a hold of its own (hold to confirm, press and hold): a finger landing on it keeps the
++// compositor from turning the hold into a right-click. It only watches touches, passively, so the element below handles
++// them as before; while one rests on it, touched is true, already when the element sees the press.
++Item {
++    readonly property bool touched: handler.active
++
++    anchors.fill: parent
++    z: 1000
++
++    PointHandler {
++        id: handler
++
++        acceptedDevices: PointerDevice.TouchScreen
++        onActiveChanged: {
++            if (active)
++                CompositorService.keepTouchHold();
++        }
++    }
++}

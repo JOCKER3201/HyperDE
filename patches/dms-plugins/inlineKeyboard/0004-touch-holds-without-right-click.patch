@@ -1,0 +1,47 @@
+Keep the compositor from turning a held key into a right-click.
+
+HyperDE's Hyprland turns a finger resting for half a second into a
+right-click, and the keyboard holds touches of its own: a held key repeats,
+a held modifier locks, candidates and quick bar actions answer a long press.
+Half a second in, the compositor cancelled the touch and right-clicked.
+
+With a DMS that knows the compositor's long press
+(CompositorService.keepTouchHold, patches/dms/0014 in HyperDE), every finger
+landing on the keyboard card asks the compositor to leave the touch alone. A
+passive PointHandler over the card watches for it, so the keys still get the
+touch. On another DMS nothing changes.
+
+diff --git a/KeyboardCard.qml b/KeyboardCard.qml
+index de8f8cf..3dd41e7 100644
+--- a/KeyboardCard.qml
++++ b/KeyboardCard.qml
+@@ -13,6 +13,7 @@ import "motion.js" as Motion
+ import qs.Common
+ import qs.DCommon.Widgets
+ import qs.Modules.DBar
++import qs.Services
+ 
+ // 键盘主体：顶部快捷条 + 候选/快捷栏 + 键区（或功能列表） + 底部把手条
+ Rectangle {
+@@ -1833,4 +1834,21 @@ Rectangle {
+ 
+     }
+ 
++    // Keys repeat and modifiers lock while a finger holds them, so no hold on the keyboard may become a right-click: a DMS
++    // that knows the compositor's long press (CompositorService.keepTouchHold, patches/dms/0014 in HyperDE) is told of
++    // every finger landing on the card. The handler only watches, passively; the keys still get the touch.
++    Item {
++        anchors.fill: parent
++        z: 1000
++        visible: typeof CompositorService.keepTouchHold === "function"
++
++        PointHandler {
++            acceptedDevices: PointerDevice.TouchScreen
++            onActiveChanged: {
++                if (active)
++                    CompositorService.keepTouchHold();
++            }
++        }
++    }
++
+ }

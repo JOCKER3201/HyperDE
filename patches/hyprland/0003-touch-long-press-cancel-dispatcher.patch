@@ -1,0 +1,107 @@
+Let a client keep a resting finger from becoming a right-click.
+
+A finger resting on a touchscreen turns into a right-click
+(patches/hyprland/0001), but some clients hold a touch for a gesture of their
+own: hold to confirm, press and hold to expand or to edit, a held key that
+repeats. Half a second into such a hold the long press cancelled the client's
+touch and right-clicked instead.
+
+The dispatcher hl.dsp.cancel_long_press() drops the long press that waits for
+the finger now resting on the screen, so the client keeps its touch. A client
+calls it when a finger lands on such an element, for example over IPC:
+`hyprctl dispatch 'hl.dsp.cancel_long_press()'`. With no long press waiting
+it does nothing.
+
+diff --git a/src/config/lua/bindings/LuaBindingsDispatchers.cpp b/src/config/lua/bindings/LuaBindingsDispatchers.cpp
+index c277716..e117fc6 100644
+--- a/src/config/lua/bindings/LuaBindingsDispatchers.cpp
++++ b/src/config/lua/bindings/LuaBindingsDispatchers.cpp
+@@ -264,6 +264,10 @@ static int dsp_releaseInputCapture(lua_State* L) {
+     return Internal::checkResult(L, CA::releaseInputCapture());
+ }
+ 
++static int dsp_cancelLongPress(lua_State* L) {
++    return Internal::checkResult(L, CA::cancelTouchLongPress());
++}
++
+ static int hlExecCmd(lua_State* L) {
+     const auto proc = Check::string(L, 1);
+ 
+@@ -389,6 +393,11 @@ static int hlReleaseInputCapture(lua_State* L) {
+     return 1;
+ }
+ 
++static int hlCancelLongPress(lua_State* L) {
++    lua_pushcclosure(L, dsp_cancelLongPress, 0);
++    return 1;
++}
++
+ static int dsp_sendShortcut(lua_State* L) {
+     const auto        modMask = Keybinds::modMaskFromString(lua_tostring(L, lua_upvalueindex(1)));
+     const std::string key     = lua_tostring(L, lua_upvalueindex(2));
+@@ -1383,6 +1392,7 @@ void Internal::registerDispatcherBindings(lua_State* L) {
+         Internal::setDispatcherFn(L, "force_renderer_reload", hlForceRendererReload, 0);
+         Internal::setDispatcherFn(L, "force_idle", hlForceIdle, 1);
+         Internal::setDispatcherFn(L, "release_input_capture", hlReleaseInputCapture, 0);
++        Internal::setDispatcherFn(L, "cancel_long_press", hlCancelLongPress, 0);
+         Internal::setDispatcherFn(L, "focus", hlFocus, 1);
+         Internal::setDispatcherFn(L, "no_op", hlNoop, 0);
+     }
+diff --git a/src/config/shared/actions/ConfigActions.cpp b/src/config/shared/actions/ConfigActions.cpp
+index 69adc22..b2ee220 100644
+--- a/src/config/shared/actions/ConfigActions.cpp
++++ b/src/config/shared/actions/ConfigActions.cpp
+@@ -1845,3 +1845,8 @@ ActionResult Actions::releaseInputCapture() {
+     PROTO::inputCapture->forceRelease();
+     return {};
+ }
++
++ActionResult Actions::cancelTouchLongPress() {
++    g_pInputManager->cancelTouchLongPress();
++    return {};
++}
+diff --git a/src/config/shared/actions/ConfigActions.hpp b/src/config/shared/actions/ConfigActions.hpp
+index 0517126..b778728 100644
+--- a/src/config/shared/actions/ConfigActions.hpp
++++ b/src/config/shared/actions/ConfigActions.hpp
+@@ -109,6 +109,7 @@ namespace Config::Actions {
+     ActionResult moveIntoOrCreateGroup(Math::eDirection dir, std::optional<PHLWINDOW> window = std::nullopt /* Active */);
+ 
+     ActionResult releaseInputCapture();
++    ActionResult cancelTouchLongPress();
+ 
+     class CActionState {
+       public:
+diff --git a/src/managers/input/InputManager.hpp b/src/managers/input/InputManager.hpp
+index b30e3e5..cad2406 100644
+--- a/src/managers/input/InputManager.hpp
++++ b/src/managers/input/InputManager.hpp
+@@ -172,6 +172,8 @@ class CInputManager {
+     void               onTouchUp(ITouch::SUpEvent, SP<ITouch> device);
+     void               onTouchMove(ITouch::SMotionEvent, SP<ITouch> device);
+     void               onTouchCancel(ITouch::SCancelEvent, SP<ITouch> device);
++    // A client holding the touch for a gesture of its own (hold to confirm, press and hold) keeps it from becoming a right-click.
++    void               cancelTouchLongPress();
+ 
+     void               onSwipeBegin(IPointer::SSwipeBeginEvent);
+     void               onSwipeEnd(IPointer::SSwipeEndEvent);
+@@ -286,7 +288,6 @@ class CInputManager {
+ 
+     SP<CEventLoopTimer> m_touchLongPressTimer;
+     void                startTouchLongPress(SP<ITouch> device, int32_t id, const Vector2D& origin);
+-    void                cancelTouchLongPress();
+     void                onTouchLongPress();
+ 
+     SP<CTabletTool>    ensureTabletToolPresent(SP<Aquamarine::ITabletTool>);
+diff --git a/tests/config/lua/LuaBindingsInternal.cpp b/tests/config/lua/LuaBindingsInternal.cpp
+index 6c0f1df..9b5a6d7 100644
+--- a/tests/config/lua/LuaBindingsInternal.cpp
++++ b/tests/config/lua/LuaBindingsInternal.cpp
+@@ -359,6 +359,7 @@ TEST_F(CConfigLuaDispatchers, enforcesFactoryArgumentLimits) {
+         {"force_renderer_reload", "", 0},
+         {"force_idle", "1"},
+         {"release_input_capture", "", 0},
++        {"cancel_long_press", "", 0},
+         {"focus", "{ direction = 'left' }"},
+         {"no_op", "", 0},
+     };

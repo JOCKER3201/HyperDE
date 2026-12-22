@@ -193,7 +193,13 @@ DMS's files stay as they are.
 HyperDE's Hyprland can turn a finger resting on a touchscreen into a right
 click (`patches/hyprland/0001`, options `input.touchdevice.long_press_right_click`
 and `long_press_time`, off and 500 ms in Hyprland itself); `defaults` turns it
-on.
+on. A program whose element holds a touch of its own keeps it from becoming a
+right-click with the dispatcher `hl.dsp.cancel_long_press()`
+(`patches/hyprland/0003`). DMS does so for its holds: the power buttons that
+confirm with a hold, control center tiles, edited grids, dock folders,
+clipboard entries, the seekbar and the keys of the on-screen keyboard
+(`patches/dms/0014`, `patches/dms-plugins/inlineKeyboard/0004`); its other
+elements still open their right-click menu on a long press.
 
 ## HyperDE's own settings
 
