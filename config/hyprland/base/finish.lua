@@ -65,3 +65,19 @@ if os.getenv("HYPERDE_SHELL") == "hyper-shell" then
         hl.bind(key, hl.dsp.exec_cmd("hyper-shell ipc " .. call[1]), { description = call[2] })
     end
 end
+
+-- The built-in panel turned by the accelerometer: hyperde turns it through `hyprctl eval` and keeps the monitor rule it
+-- used in $HYPERDE_ROTATION_CONFIG while the panel is turned, so a reload of this config (or a Hyprland started again
+-- after a crash) keeps the picture, the touchscreen and the pen the same way up. Hyprland maps touch and pen
+-- coordinates onto the output unturned, so they get the output's transform too.
+do
+    local path = os.getenv("HYPERDE_ROTATION_CONFIG")
+    local ok, rule = false, nil
+    if path then
+        ok, rule = pcall(dofile, path)
+    end
+    if ok and type(rule) == "table" and type(rule.output) == "string" and type(rule.transform) == "number" then
+        hl.monitor(rule)
+        hl.config({ input = { touchdevice = { transform = rule.transform }, tablet = { transform = rule.transform } } })
+    end
+end

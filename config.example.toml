@@ -27,11 +27,19 @@
 # switch, "on" and "off" hold it (`hyperde tablet` changes it for the session).
 # tablet_mode = "auto"
 
+# Automatic rotation of the built-in panel with the accelerometer: "tablet"
+# only in tablet mode, "always", or "off"; `hyperde rotation on|off` is the
+# switch for the user. rotate_output names the output to turn (default: the
+# first built-in panel); sensor is what reports the accelerometer.
+# auto_rotate = "tablet"
+# rotate_output = "eDP-1"
+# sensor = ["monitor-sensor", "--accel"]
+
 # Services, started once Hyprland answers on its IPC socket and reports its
 # environment, in this order. Commands are looked up in PATH, which starts
 # with HyperDE's prefixes. Listing any [[service]] replaces the default list,
-# so keep the shell (DMS or hyper-shell), mpvbackground, ydotoold (only DMS
-# needs it) and accelerometer in it.
+# so keep the shell (DMS or hyper-shell), mpvbackground and ydotoold (only DMS
+# needs it) in it.
 #
 # A service that exits with a non-zero status is started again after
 # restart_delay seconds, unless it crashed more than max_restarts times within
@@ -53,13 +61,6 @@ restart_delay = 1
 [[service]]
 name = "ydotoold"
 command = ["ydotoold"]
-
-# Keeps the accelerometer on through iio-sensor-proxy: some convertibles report
-# their tablet mode switch only then.
-[[service]]
-name = "accelerometer"
-command = ["monitor-sensor", "--accel"]
-optional = true
 
 # [[service]]
 # name = "idle"

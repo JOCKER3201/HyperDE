@@ -92,9 +92,8 @@ active local session create virtual input devices (for `ydotoold`, see below).
 `hyperde` starts Hyprland through `start-hyprland` (Hyprland's crash watchdog)
 with the session's config file and waits until the compositor answers on its
 IPC socket and reports its environment. Then it starts the services, by
-default `dms run`, `mpvbackground-daemon`, `ydotoold` (through which DMS's
-on-screen keyboard types) and, where iio-sensor-proxy is installed,
-`monitor-sensor --accel` (see "Tablet mode"), and looks after them:
+default `dms run`, `mpvbackground-daemon` and `ydotoold` (through which DMS's
+on-screen keyboard types), and looks after them:
 
 - a service that crashes (non-zero exit) is started again after a short pause,
   and given up on if it keeps crashing;
@@ -281,6 +280,11 @@ another workspace or a new one.
   and for a service to end.
 - `tablet_mode`: `auto` (default) follows a convertible's tablet mode switch,
   `on` and `off` hold tablet mode.
+- `auto_rotate`: `tablet` (default) turns the built-in panel with the
+  accelerometer in tablet mode only, `always` also out of it, `off` never (see
+  "Automatic rotation"); `rotate_output` names the output to turn (default:
+  the first built-in panel, `eDP-*`, `LVDS-*` or `DSI-*`), `sensor` the program
+  that reports the accelerometer (default `monitor-sensor --accel`).
 - `[[service]]` tables: `name`, `command`, the restart limits and `optional`
   (a service whose program is not installed is left out instead of failing).
 
@@ -326,9 +330,9 @@ bar (`patches/dms-plugins/inlineKeyboard/0003`).
 
 Some convertibles report their tablet mode switch only while the sensor hub's
 accelerometer is on, and Linux leaves it off unless a program asks for it.
-HyperDE's `accelerometer` service (`monitor-sensor --accel`, from
-iio-sensor-proxy) keeps it on for the whole session; without iio-sensor-proxy
-it is left out.
+The session follows the accelerometer for the whole session (`monitor-sensor
+--accel`, from iio-sensor-proxy, see "Automatic rotation"), which keeps it on;
+without iio-sensor-proxy there is nothing to follow.
 
 Whether a convertible reports its switch also depends on the kernel. Intel's
 `intel-vbtn` creates "Intel Virtual Switches" at the first tablet mode
@@ -336,6 +340,34 @@ event; `intel-hid` reports the switch only on machines whose firmware calls
 them convertible (DMI chassis type 31 or 32), unless the module option
 `intel_hid.enable_sw_tablet_mode=1` asks for it. Without a switch, `hyperde
 tablet on` and `off` set the mode by hand.
+
+## Automatic rotation
+
+The session follows the accelerometer through iio-sensor-proxy
+(`monitor-sensor --accel`) and turns the built-in panel the way the device is
+held, as Android does: by default only in tablet mode (`auto_rotate`), and back
+upright when tablet mode ends. The touchscreen and the pen turn with it:
+Hyprland maps their coordinates onto the output unturned, so the session gives
+them the output's transform too (`input:touchdevice:transform`,
+`input:tablet:transform`). It turns the panel through `hyprctl eval` with a
+monitor rule that keeps the panel's mode, place and scale, and keeps that rule
+in `$HYPERDE_ROTATION_CONFIG` while the panel is turned, so `finish.lua` applies
+it again when Hyprland reloads its config. Lying flat, the panel stays as it
+is.
+
+Android's auto-rotate switch is `hyperde rotation`: turned off, the picture
+stays the way it is until it is turned on again, also in the next session.
+The desktop shells read the state from the JSON file `$HYPERDE_ROTATION_FILE`
+names (replaced in one rename, so it can be watched): `available` (there is an
+accelerometer and rotation is not off in the settings), `on` (the switch),
+`active` (the panel turns now), `orientation` and `transform`. hyper-shell's
+quick settings show the switch as the Auto-rotate tile.
+
+```sh
+hyperde rotation             # the switch, the orientation and the transform
+hyperde rotation off         # keep the picture as it is (on: turn it again)
+hyperde rotation toggle
+```
 
 ## The plain Hyprland session
 

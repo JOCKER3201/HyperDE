@@ -44,6 +44,7 @@ import json
 import logging
 import os
 import pathlib
+import re
 import selectors
 import shlex
 import shutil
@@ -112,10 +113,8 @@ def default_services(shell="dms"):
                         "variant:boolean:true"],
             "optional": True,
         })
-    # Some convertibles report their tablet mode switch only while the sensor
-    # hub's accelerometer is on; monitor-sensor keeps it claimed through
-    # iio-sensor-proxy. Left out where iio-sensor-proxy is not installed.
-    services.append({"name": "accelerometer", "command": ["monitor-sensor", "--accel"], "optional": True})
+    # The accelerometer needs no service: the session watches it itself (see
+    # OrientationWatcher), which also keeps it on for the tablet mode switch.
     return services
 
 
@@ -141,6 +140,21 @@ ACCESSIBILITY_VARIABLES = {
 # switch:on:tablet-mode and switch:off:tablet-mode report it); "on" and "off"
 # hold tablet mode whatever the switch says.
 TABLET_MODES = ("auto", "on", "off")
+
+# Rotation of the built-in panel by the accelerometer: "tablet" only while the
+# desktop is in tablet mode (a convertible folded into a tablet), "always", or
+# "off". `hyperde rotation on|off` turns it on and off for the user (Android's
+# auto-rotate tile), and stays so across sessions.
+AUTO_ROTATE_MODES = ("tablet", "always", "off")
+
+# iio-sensor-proxy's orientations (AccelerometerOrientation) and the output
+# transforms that keep the picture upright (wl_output.transform, counter-
+# clockwise), as GNOME's mutter maps them: the left edge up is the device
+# turned clockwise, so the picture turns 90 degrees back.
+ORIENTATION_TRANSFORMS = {"normal": 0, "left-up": 1, "bottom-up": 2, "right-up": 3}
+
+# The connector names of built-in panels; rotate_output names another output.
+BUILTIN_OUTPUT_PREFIXES = ("eDP", "LVDS", "DSI")
 
 log = logging.getLogger("hyperde")
 
@@ -176,6 +190,12 @@ class Config:
     env_timeout: float = 10.0
     tablet_mode: str = "auto"
     shell: str = "dms"
+    auto_rotate: str = "tablet"
+    # The output to rotate; empty for the first built-in panel.
+    rotate_output: str = ""
+    # What reports the accelerometer's orientation, as iio-sensor-proxy's
+    # monitor-sensor prints it.
+    sensor: list = dataclasses.field(default_factory=lambda: ["monitor-sensor", "--accel"])
 
 
 def xdg_dir(variable, fallback):
@@ -428,7 +448,13 @@ def load_config(path=None):
     tablet_mode = _require(data, "tablet_mode", str, str(path), "auto")
     if tablet_mode not in TABLET_MODES:
         raise ConfigError(f"{path}: 'tablet_mode' must be one of {', '.join(TABLET_MODES)}")
-    return Config(hyprland_config=hyprland_config, compositor=compositor, hyprctl=hyprctl, services=services, tablet_mode=tablet_mode, shell=shell, **timeouts)
+    auto_rotate = _require(data, "auto_rotate", str, str(path), "tablet")
+    if auto_rotate not in AUTO_ROTATE_MODES:
+        raise ConfigError(f"{path}: 'auto_rotate' must be one of {', '.join(AUTO_ROTATE_MODES)}")
+    rotate_output = _require(data, "rotate_output", str, str(path), "")
+    sensor = _command(data.get("sensor", ["monitor-sensor", "--accel"]), f"{path}: sensor")
+    return Config(hyprland_config=hyprland_config, compositor=compositor, hyprctl=hyprctl, services=services, tablet_mode=tablet_mode, shell=shell,
+                  auto_rotate=auto_rotate, rotate_output=rotate_output, sensor=sensor, **timeouts)
 
 
 def set_shell(path, shell):
@@ -532,6 +558,153 @@ def lua_string(text):
 
 
 # --- services ----------------------------------------------------------------
+
+
+def lua_value(value):
+    """A Lua literal for a string, a boolean or a number."""
+    if isinstance(value, str):
+        return lua_string(value)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return repr(value)
+
+
+def parse_sensor_line(line):
+    """What a line of monitor-sensor says about the accelerometer: ("available",
+    orientation) when it shows up, ("orientation", orientation) when the
+    orientation changes, ("unavailable", None) when it is not there or
+    iio-sensor-proxy went away, None for anything else."""
+    match = re.search(r"Has accelerometer \(orientation: ([\w-]+)", line)
+    if match:
+        return ("available", match.group(1))
+    match = re.search(r"Accelerometer orientation changed: ([\w-]+)", line)
+    if match:
+        return ("orientation", match.group(1))
+    if "No accelerometer" in line or "iio-sensor-proxy vanished" in line:
+        return ("unavailable", None)
+    return None
+
+
+def rotation_output(monitors, name=""):
+    """The output to rotate, from `hyprctl -j monitors`: the one named, else the
+    first built-in panel; None if there is none."""
+    for monitor in monitors:
+        output = monitor.get("name", "")
+        if (output == name) if name else output.startswith(BUILTIN_OUTPUT_PREFIXES):
+            return monitor
+    return None
+
+
+def rotation_rule(monitor, transform):
+    """Hyprland's monitor rule that turns the output to transform and keeps its
+    mode, place and scale (a rule of the user's for the output gives the rest)."""
+    return {
+        "output": monitor["name"],
+        "mode": f"{monitor['width']}x{monitor['height']}@{float(monitor['refreshRate']):.3f}",
+        "position": f"{monitor['x']}x{monitor['y']}",
+        "scale": monitor["scale"],
+        "transform": transform,
+    }
+
+
+def rotation_lua(rule):
+    """The Lua that turns the output and, with it, the touchscreens and pens,
+    whose coordinates Hyprland maps onto the output unturned."""
+    fields = ", ".join(f"{key} = {lua_value(value)}" for key, value in rule.items())
+    transform = rule["transform"]
+    return (f"hl.monitor({{ {fields} }})\n"
+            f"hl.config({{ input = {{ touchdevice = {{ transform = {transform} }}, tablet = {{ transform = {transform} }} }} }})")
+
+
+class OrientationWatcher:
+    """Follows the accelerometer's orientation through iio-sensor-proxy's
+    monitor-sensor, which holds a claim on the accelerometer while it runs.
+    The accelerometer so stays on for the whole session: some convertibles
+    report their tablet mode switch only while it is on. monitor-sensor is
+    started again when it ends, and left out where it is not installed."""
+
+    RESTART_DELAY = 5.0
+    MAX_LINE = 1 << 16
+
+    def __init__(self, command):
+        self.command = command
+        self.proc = None
+        self.pending = b""
+        self.available = False
+        self.orientation = None
+        self.next_start = 0.0
+        self.missing = False
+
+    def due(self, now):
+        return self.proc is None and not self.missing and now >= self.next_start
+
+    def start(self, env, selector, now):
+        if shutil.which(self.command[0], path=env.get("PATH")) is None:
+            log.info("%s is not installed: no accelerometer to follow", self.command[0])
+            self.missing = True
+            return
+        try:
+            self.proc = subprocess.Popen(self.command, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError as error:
+            log.warning("cannot start %s: %s", self.command[0], error)
+            self.next_start = now + self.RESTART_DELAY
+            return
+        os.set_blocking(self.proc.stdout.fileno(), False)
+        selector.register(self.proc.stdout, selectors.EVENT_READ, "sensor")
+        log.info("following the accelerometer through %s (pid %d)", self.command[0], self.proc.pid)
+
+    def read(self, selector, now):
+        """Takes what monitor-sensor printed; True when the orientation or the
+        accelerometer's presence changed."""
+        try:
+            data = os.read(self.proc.stdout.fileno(), 4096)
+        except BlockingIOError:
+            return False
+        if not data:
+            self.end(selector)
+            log.warning("%s ended; starting it again in %.0f s", self.command[0], self.RESTART_DELAY)
+            self.next_start = now + self.RESTART_DELAY
+            changed = self.available
+            self.available = False
+            return changed
+        *lines, self.pending = (self.pending + data).split(b"\n")
+        self.pending = self.pending[-self.MAX_LINE:]
+        before = (self.available, self.orientation)
+        for line in lines:
+            event = parse_sensor_line(line.decode(errors="replace"))
+            if event is None:
+                continue
+            kind, orientation = event
+            if kind == "unavailable":
+                self.available = False
+                continue
+            self.available = True
+            self.orientation = orientation
+        if (self.available, self.orientation) != before:
+            log.info("accelerometer: %s", f"orientation {self.orientation}" if self.available else "not available")
+            return True
+        return False
+
+    def end(self, selector):
+        proc, self.proc = self.proc, None
+        if proc is None:
+            return
+        selector.unregister(proc.stdout)
+        proc.stdout.close()
+        self.pending = b""
+        if proc.poll() is None:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        try:
+            proc.wait(2)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.wait()
 
 
 class Service:
@@ -651,6 +824,21 @@ class Session:
         self.tablet_mode = config.tablet_mode
         self.tablet_switch = False
         self.tablet_published = None
+        # Automatic rotation of the built-in panel. The user's switch stays in
+        # the state directory across sessions. The state goes to the desktop
+        # shells in HYPERDE_ROTATION_FILE (JSON), and the monitor rule of a
+        # turned panel to Hyprland's config in HYPERDE_ROTATION_CONFIG, which
+        # HyperDE's finish.lua applies again on every load of the config.
+        self.sensor = OrientationWatcher(config.sensor)
+        self.rotation_switch_path = state_dir / "auto-rotate"
+        self.rotation_on = self.load_rotation_switch()
+        self.rotation_path = runtime_dir / "hyperde" / f"{os.getpid()}.rotation"
+        self.rotation_config_path = runtime_dir / "hyperde" / f"{os.getpid()}.rotation.lua"
+        # The transform HyperDE gave the panel last (None: it never turned it).
+        self.applied_transform = None
+        self.rotation_published = None
+        self.rotation_retry = 0.0
+        self.rotation_problem = None
         self.compositor = None
         self.instance = None
         self.instance_seen = 0.0
@@ -688,6 +876,8 @@ class Session:
                 env[variable] = str(settings_home() / name)
         env["HYPERDE_ROOT"] = str(self.root)
         env["HYPERDE_TABLET_MODE_FILE"] = str(self.tablet_path)
+        env["HYPERDE_ROTATION_FILE"] = str(self.rotation_path)
+        env["HYPERDE_ROTATION_CONFIG"] = str(self.rotation_config_path)
         # Which desktop shell runs, for Hyprland's config (its keys) and the shell.
         env["HYPERDE_SHELL"] = self.config.shell
         if self.config.shell == "hyper-shell":
@@ -714,6 +904,7 @@ class Session:
         env["HYPRLAND_INSTANCE_SIGNATURE"] = self.instance.signature
         env["HYPERDE_SOCKET"] = str(self.socket_path)
         env["HYPERDE_TABLET_MODE_FILE"] = str(self.tablet_path)
+        env["HYPERDE_ROTATION_FILE"] = str(self.rotation_path)
         env["HYPERDE_SHELL"] = self.config.shell
         return env
 
@@ -742,7 +933,121 @@ class Session:
         elif value != "status":
             return {"ok": False, "error": f"unknown tablet request '{value}'"}
         self.publish_tablet_mode()
+        self.update_rotation(time.monotonic())
         return {"ok": True, "tablet": self.tablet_state()}
+
+    def load_rotation_switch(self):
+        try:
+            return self.rotation_switch_path.read_text().strip() != "off"
+        except OSError:
+            return True
+
+    def rotation_state(self):
+        follows = self.config.auto_rotate == "always" or (self.config.auto_rotate == "tablet" and self.tablet_state()["active"])
+        available = self.config.auto_rotate != "off" and self.sensor.available
+        return {
+            "mode": self.config.auto_rotate,
+            "available": available,
+            "on": self.rotation_on,
+            # The panel turns with the accelerometer now.
+            "active": available and follows and self.rotation_on,
+            "orientation": self.sensor.orientation if self.sensor.available else "undefined",
+            "transform": self.applied_transform or 0,
+        }
+
+    def rotation_target(self):
+        """The transform the built-in panel should get now, or None to leave it as it is."""
+        if self.config.auto_rotate == "off":
+            return None
+        if self.config.auto_rotate == "tablet" and not self.tablet_state()["active"]:
+            # Out of tablet mode the panel goes back upright, if HyperDE turned it.
+            return 0 if self.applied_transform not in (None, 0) else None
+        if not self.rotation_on or not self.sensor.available:
+            # Turned off, the picture stays the way it is, as Android's auto-rotate does.
+            return None
+        transform = ORIENTATION_TRANSFORMS.get(self.sensor.orientation)
+        # Upright already, unless HyperDE turned it.
+        if transform == 0 and self.applied_transform is None:
+            return None
+        return transform
+
+    def update_rotation(self, now):
+        target = self.rotation_target()
+        if target is not None and target != self.applied_transform and self.instance is not None and now >= self.rotation_retry:
+            problem = self.apply_rotation(target)
+            if problem is None:
+                self.applied_transform = target
+                self.rotation_problem = None
+            else:
+                # Logged once until it changes; tried again in a while.
+                if problem != self.rotation_problem:
+                    log.warning("rotation: %s", problem)
+                self.rotation_problem = problem
+                self.rotation_retry = now + 5
+        self.publish_rotation()
+
+    def apply_rotation(self, transform):
+        """Turns the built-in panel, the touchscreens and the pens to transform;
+        None when done, else what went wrong."""
+        hyprctl = self.config.hyprctl + ["--instance", self.instance.signature]
+        env = self.base_env()
+        try:
+            result = subprocess.run(hyprctl + ["-j", "monitors"], capture_output=True, text=True, timeout=5, check=False, env=env)
+            monitors = json.loads(result.stdout)
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            return f"cannot list the outputs: {error}"
+        if not isinstance(monitors, list):
+            return "cannot list the outputs"
+        monitor = rotation_output(monitors, self.config.rotate_output)
+        if monitor is None:
+            return f"no output named {self.config.rotate_output}" if self.config.rotate_output else "no built-in panel to turn"
+        try:
+            rule = rotation_rule(monitor, transform)
+            result = subprocess.run(hyprctl + ["eval", rotation_lua(rule)], capture_output=True, text=True, timeout=5, check=False, env=env)
+        except (KeyError, TypeError, ValueError) as error:
+            return f"cannot read the output {monitor.get('name')}: {error}"
+        except (OSError, subprocess.SubprocessError) as error:
+            return f"cannot reach Hyprland: {error}"
+        reply = result.stdout.strip() or result.stderr.strip() or f"hyprctl exited with status {result.returncode}"
+        if reply != "ok":
+            return f"Hyprland did not turn {rule['output']}: {reply}"
+        # What Hyprland's config applies again when it loads (finish.lua).
+        if transform == 0:
+            try:
+                self.rotation_config_path.unlink()
+            except FileNotFoundError:
+                pass
+        else:
+            fields = ", ".join(f"{key} = {lua_value(value)}" for key, value in rule.items())
+            staging = self.rotation_config_path.with_name(self.rotation_config_path.name + ".new")
+            staging.write_text(f"-- The rotation hyperde gave the built-in panel; Hyprland's config applies it on every load.\nreturn {{ {fields} }}\n")
+            os.replace(staging, self.rotation_config_path)
+        log.info("rotation: %s turned to transform %d (orientation %s)", rule["output"], transform, self.sensor.orientation)
+        return None
+
+    def publish_rotation(self):
+        state = self.rotation_state()
+        if state == self.rotation_published:
+            return
+        staging = self.rotation_path.with_name(self.rotation_path.name + ".new")
+        staging.write_text(json.dumps(state) + "\n")
+        os.replace(staging, self.rotation_path)
+        self.rotation_published = state
+
+    def control_rotation(self, request):
+        value = request.get("rotation", "status")
+        if value == "toggle":
+            value = "off" if self.rotation_on else "on"
+        if value in ("on", "off"):
+            self.rotation_on = value == "on"
+            self.rotation_switch_path.parent.mkdir(parents=True, exist_ok=True)
+            self.rotation_switch_path.write_text(value + "\n")
+            log.info("automatic rotation turned %s", value)
+            self.update_rotation(time.monotonic())
+        elif value != "status":
+            return {"ok": False, "error": f"unknown rotation request '{value}'"}
+        self.publish_rotation()
+        return {"ok": True, "rotation": self.rotation_state()}
 
     def open_control_socket(self):
         self.socket_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -805,6 +1110,8 @@ class Session:
             return self.accept_environment(request)
         if action == "tablet":
             return self.control_tablet(request)
+        if action == "rotation":
+            return self.control_rotation(request)
         if not name:
             if action != "status":
                 return {"ok": False, "error": "name a service"}
@@ -966,6 +1273,7 @@ class Session:
         self.selector.register(wake_read, selectors.EVENT_READ, "wake")
         server = self.open_control_socket()
         self.publish_tablet_mode()
+        self.publish_rotation()
         next_error_log = 0.0
         try:
             self.start_compositor()
@@ -973,6 +1281,9 @@ class Session:
                 for key, _ in self.selector.select(self.TICK):
                     if key.data == "control":
                         self.handle_client(server)
+                    elif key.data == "sensor":
+                        if self.sensor.proc is not None and self.sensor.read(self.selector, time.monotonic()):
+                            self.update_rotation(time.monotonic())
                     else:
                         try:
                             wake_read.recv(512)
@@ -989,6 +1300,9 @@ class Session:
                         service.reap(now)
                     self.track_instance(now)
                     self.start_due_services(now)
+                    if self.sensor.due(now):
+                        self.sensor.start(self.base_env(), self.selector, now)
+                    self.update_rotation(now)
                 except Exception:
                     if now >= next_error_log:
                         log.exception("unexpected error; the session goes on")
@@ -997,9 +1311,10 @@ class Session:
                 log.info("received signal %d, ending the session", self.quit_signal)
         finally:
             self.stop_everything()
+            self.sensor.end(self.selector)
             self.selector.close()
             server.close()
-            for path in (self.socket_path, self.tablet_path):
+            for path in (self.socket_path, self.tablet_path, self.rotation_path, self.rotation_config_path):
                 try:
                     path.unlink()
                 except FileNotFoundError:
@@ -1104,6 +1419,30 @@ def run_tablet(args):
     return 0
 
 
+def run_rotation(args):
+    path = args.socket or os.environ.get("HYPERDE_SOCKET", "")
+    if not path:
+        print("hyperde: HYPERDE_SOCKET is not set; run this inside a HyperDE session or pass --socket", file=sys.stderr)
+        return 2
+    try:
+        reply = send_request(path, {"action": "rotation", "rotation": args.state})
+    except (OSError, ValueError) as error:
+        print(f"hyperde: cannot reach the session at {path}: {error}", file=sys.stderr)
+        return 1
+    if not reply.get("ok"):
+        print(f"hyperde: {reply.get('error', 'request failed')}", file=sys.stderr)
+        return 1
+    state = reply.get("rotation", {})
+    if state.get("mode") == "off":
+        print("automatic rotation: off (auto_rotate = \"off\" in the settings)")
+    elif not state.get("available"):
+        print(f"automatic rotation: {'on' if state.get('on') else 'off'} (no accelerometer)")
+    else:
+        where = "in tablet mode" if state.get("mode") == "tablet" else "always"
+        print(f"automatic rotation: {'on' if state.get('on') else 'off'} ({where}; orientation {state.get('orientation')}, transform {state.get('transform')})")
+    return 0
+
+
 def run_report_env(args):
     path = args.socket or os.environ.get("HYPERDE_SOCKET", "")
     signature = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
@@ -1157,6 +1496,15 @@ def main(argv=None):
         help="auto: follow the tablet mode switch; on, off: hold it; switch-on, switch-off: what Hyprland's switch binds report (default: status)",
     )
     tablet.add_argument("--socket", help="control socket (default: $HYPERDE_SOCKET)")
+    rotation = commands.add_parser("rotation", help="show, or turn on or off, the automatic rotation of the built-in panel")
+    rotation.add_argument(
+        "state",
+        nargs="?",
+        default="status",
+        choices=["status", "on", "off", "toggle"],
+        help="on: turn the panel with the accelerometer; off: keep it the way it is; toggle (default: status)",
+    )
+    rotation.add_argument("--socket", help="control socket (default: $HYPERDE_SOCKET)")
     shell = commands.add_parser("shell", help="show the desktop shell, or choose the one the next session runs")
     shell.add_argument("name", nargs="?", choices=SHELLS, help="dms (DankMaterialShell) or hyper-shell; without it, show the current one")
     report = commands.add_parser("report-env", help="hand the session Hyprland's environment (Hyprland runs it when the session asks)")
@@ -1167,6 +1515,8 @@ def main(argv=None):
             return run_ctl(args)
         if args.command == "tablet":
             return run_tablet(args)
+        if args.command == "rotation":
+            return run_rotation(args)
         if args.command == "shell":
             return run_shell(args)
         if args.command == "report-env":

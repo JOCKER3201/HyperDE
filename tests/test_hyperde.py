@@ -74,6 +74,17 @@ if args == ["instances", "-j"]:
     path = runtime / "instances.json"
     print(path.read_text() if path.exists() else "[]")
     sys.exit(0)
+if args == ["-j", "monitors"]:
+    print(json.dumps([
+        {"name": "DP-1", "width": 2560, "height": 1440, "refreshRate": 144.0, "x": 1920, "y": 0, "scale": 1.0, "transform": 0},
+        {"name": "eDP-1", "width": 1920, "height": 1080, "refreshRate": 60.0, "x": 0, "y": 0, "scale": 1.25, "transform": 0},
+    ]))
+    sys.exit(0)
+if args[:1] == ["eval"] and " ".join(args[1:]).startswith("hl.monitor("):
+    with open(runtime / "evals", "a") as evals:
+        evals.write(json.dumps(" ".join(args[1:])) + "\n")
+    print("ok")
+    sys.exit(0)
 
 
 def run(command):
@@ -101,6 +112,23 @@ elif args[:2] == ["dispatch", "exec"] and not lua:
 else:
     print("error: the stand-in does not know this request")
     sys.exit(1)
+"""
+
+# Plays iio-sensor-proxy's monitor-sensor: an accelerometer that shows up
+# upright, then turns to each orientation written to $OUT/orientation.
+FAKE_SENSOR = """
+import os, pathlib, time
+lines = pathlib.Path(os.environ["OUT"]) / "orientation"
+print("    Waiting for iio-sensor-proxy to appear", flush=True)
+print("+++ iio-sensor-proxy appeared", flush=True)
+print("=== Has accelerometer (orientation: normal, tilt: vertical)", flush=True)
+seen = 0
+while True:
+    text = lines.read_text().splitlines() if lines.exists() else []
+    for orientation in text[seen:]:
+        print("    Accelerometer orientation changed: " + orientation, flush=True)
+    seen = len(text)
+    time.sleep(0.05)
 """
 
 # What a service writes on start: the variables HyperDE must hand over.
@@ -143,11 +171,11 @@ class ConfigTests(unittest.TestCase):
                 ("dms", ["dms", "run"]),
                 ("mpvbackground", ["mpvbackground-daemon"]),
                 ("ydotoold", ["ydotoold"]),
-                ("accelerometer", ["monitor-sensor", "--accel"]),
             ],
         )
-        self.assertEqual([s.name for s in config.services if s.optional], ["accelerometer"])
+        self.assertEqual([s.name for s in config.services if s.optional], [])
         self.assertEqual((config.stop_timeout, config.env_timeout, config.tablet_mode), (5.0, 10.0, "auto"))
+        self.assertEqual((config.auto_rotate, config.rotate_output, config.sensor), ("tablet", "", ["monitor-sensor", "--accel"]))
 
     def test_file_overrides(self):
         config = hyperde.load_config(self.write("""
@@ -155,6 +183,9 @@ class ConfigTests(unittest.TestCase):
             stop_timeout = 3
             env_timeout = 0.5
             tablet_mode = "on"
+            auto_rotate = "always"
+            rotate_output = "DSI-1"
+            sensor = ["sensor", "--accel"]
             [[service]]
             name = "shell"
             command = ["shell", "--flag"]
@@ -163,6 +194,7 @@ class ConfigTests(unittest.TestCase):
             optional = true
         """))
         self.assertEqual(config.hyprland_config, self.dir / "elsewhere" / "hyprland.lua")
+        self.assertEqual((config.auto_rotate, config.rotate_output, config.sensor), ("always", "DSI-1", ["sensor", "--accel"]))
         self.assertIn(str(self.dir / "elsewhere" / "hyprland.lua"), config.compositor)
         self.assertEqual((config.stop_timeout, config.env_timeout, config.tablet_mode), (3.0, 0.5, "on"))
         (service,) = config.services
@@ -179,7 +211,6 @@ class ConfigTests(unittest.TestCase):
                 ("accessibility-bus", ["dbus-send", "--session", "--print-reply", "--dest=org.a11y.Bus", "/org/a11y/bus",
                                        "org.freedesktop.DBus.Properties.Set", "string:org.a11y.Status", "string:IsEnabled",
                                        "variant:boolean:true"]),
-                ("accelerometer", ["monitor-sensor", "--accel"]),
             ],
         )
         self.assertTrue(next(s for s in config.services if s.name == "accessibility-bus").optional)
@@ -222,6 +253,10 @@ class ConfigTests(unittest.TestCase):
             'env_timeout = -1',
             'tablet_mode = "sideways"',
             'tablet_mode = true',
+            'auto_rotate = "sometimes"',
+            'auto_rotate = false',
+            'rotate_output = 1',
+            'sensor = "monitor-sensor"',
             '[[service]]\nname = "a"\ncommand = "not a list"',
             '[[service]]\nname = "a"\ncommand = ["x"]\n[[service]]\nname = "a"\ncommand = ["y"]',
             '[[service]]\nname = "../a"\ncommand = ["x"]',
@@ -294,6 +329,46 @@ class PrefixTests(unittest.TestCase):
             env = env_for("hyper-shell", {"QT_LINUX_ACCESSIBILITY_ALWAYS_ON": "0"})
             self.assertEqual(env["QT_LINUX_ACCESSIBILITY_ALWAYS_ON"], "0")
             self.assertEqual(env["GNOME_ACCESSIBILITY"], "1")
+
+
+class RotationTests(unittest.TestCase):
+    def test_monitor_sensor_lines(self):
+        cases = [
+            ("    Waiting for iio-sensor-proxy to appear", None),
+            ("+++ iio-sensor-proxy appeared", None),
+            ("=== Has accelerometer (orientation: normal, tilt: vertical)", ("available", "normal")),
+            ("=== Has accelerometer (orientation: left-up)", ("available", "left-up")),
+            ("    Accelerometer orientation changed: bottom-up", ("orientation", "bottom-up")),
+            ("    Tilt changed: tilted-down", None),
+            ("=== No accelerometer", ("unavailable", None)),
+            ("--- iio-sensor-proxy vanished, waiting for it to appear", ("unavailable", None)),
+        ]
+        for line, expected in cases:
+            with self.subTest(line=line):
+                self.assertEqual(hyperde.parse_sensor_line(line), expected)
+
+    def test_the_built_in_panel_is_the_one_turned(self):
+        monitors = [{"name": "DP-1"}, {"name": "HDMI-A-1"}, {"name": "eDP-1"}, {"name": "eDP-2"}]
+        self.assertEqual(hyperde.rotation_output(monitors)["name"], "eDP-1")
+        self.assertEqual(hyperde.rotation_output(monitors, "HDMI-A-1")["name"], "HDMI-A-1")
+        self.assertIsNone(hyperde.rotation_output(monitors, "DSI-1"))
+        self.assertIsNone(hyperde.rotation_output([{"name": "DP-1"}]))
+        self.assertEqual(hyperde.rotation_output([{"name": "DSI-1"}])["name"], "DSI-1")
+
+    def test_the_rule_keeps_the_mode_place_and_scale(self):
+        monitor = {"name": "eDP-1", "width": 2400, "height": 1600, "refreshRate": 59.99900, "x": 0, "y": 0, "scale": 1.5, "transform": 0}
+        rule = hyperde.rotation_rule(monitor, 3)
+        self.assertEqual(rule, {"output": "eDP-1", "mode": "2400x1600@59.999", "position": "0x0", "scale": 1.5, "transform": 3})
+        self.assertEqual(
+            hyperde.rotation_lua(rule).splitlines(),
+            [
+                'hl.monitor({ output = "eDP-1", mode = "2400x1600@59.999", position = "0x0", scale = 1.5, transform = 3 })',
+                "hl.config({ input = { touchdevice = { transform = 3 }, tablet = { transform = 3 } } })",
+            ],
+        )
+
+    def test_orientations_map_as_mutter_maps_them(self):
+        self.assertEqual(hyperde.ORIENTATION_TRANSFORMS, {"normal": 0, "left-up": 1, "bottom-up": 2, "right-up": 3})
 
 
 class SettingsTests(unittest.TestCase):
@@ -563,6 +638,104 @@ class SessionTests(unittest.TestCase):
         os.kill(self.fake_hyprland_pid(), signal.SIGTERM)
         self.assertEqual(self.proc.wait(15), 0)
         self.assertFalse(path.exists())
+
+    def rotation_session(self, *settings):
+        (self.dir / "sensor.py").write_text(textwrap.dedent(FAKE_SENSOR))
+        out = self.start([("steady", ["sh", "-c", 'echo "$HYPERDE_ROTATION_FILE" >> "$OUT/steady"; exec sleep 1000'], [])],
+                         extra=[f'sensor = ["{sys.executable}", "{self.dir / "sensor.py"}"]', *settings])
+        state_path = self.runtime / "hyperde" / f"{self.proc.pid}.rotation"
+        wait_for(lambda: state_path.exists() and self.count(out / "steady") == 1, what="the rotation file and steady")
+        self.assertEqual(self.lines(out / "steady")[0], [str(state_path)])
+        return out, state_path
+
+    def evals(self):
+        path = self.runtime / "evals"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def transforms(self):
+        return [int(chunk.split("transform = ")[1].split(" ")[0]) for chunk in self.evals()]
+
+    def command(self, *args):
+        result = subprocess.run([sys.executable, str(SCRIPT), *args, "--socket", str(self.socket)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout.strip()
+
+    def test_rotation_follows_the_accelerometer_in_tablet_mode(self):
+        out, state_path = self.rotation_session()
+        config_path = self.runtime / "hyperde" / f"{self.proc.pid}.rotation.lua"
+
+        def state():
+            return json.loads(state_path.read_text())
+
+        def turn(orientation, transforms):
+            with open(out / "orientation", "a") as lines:
+                lines.write(orientation + "\n")
+            wait_for(lambda: state()["orientation"] == orientation, what=f"the orientation {orientation}")
+            if transforms == self.transforms():
+                # Nothing to wait for: make sure nothing comes.
+                time.sleep(0.5)
+            wait_for(lambda: self.transforms() == transforms, what=f"the transforms {transforms}")
+
+        wait_for(lambda: state()["available"], what="the accelerometer")
+        self.assertEqual(state(), {"mode": "tablet", "available": True, "on": True, "active": False, "orientation": "normal", "transform": 0})
+        # Out of tablet mode the panel stays as it is.
+        turn("left-up", [])
+        # In tablet mode it follows the accelerometer, and the touchscreen and the pen with it.
+        self.command("tablet", "switch-on")
+        wait_for(lambda: self.transforms() == [1], what="the panel turned")
+        self.assertEqual(
+            self.evals()[0].splitlines(),
+            [
+                'hl.monitor({ output = "eDP-1", mode = "1920x1080@60.000", position = "0x0", scale = 1.25, transform = 1 })',
+                "hl.config({ input = { touchdevice = { transform = 1 }, tablet = { transform = 1 } } })",
+            ],
+        )
+        wait_for(lambda: state()["transform"] == 1, what="the published transform")
+        self.assertTrue(state()["active"])
+        # What Hyprland's config applies again on a reload.
+        self.assertIn('return { output = "eDP-1", mode = "1920x1080@60.000", position = "0x0", scale = 1.25, transform = 1 }', config_path.read_text())
+        turn("bottom-up", [1, 2])
+        # Turned off, the picture stays as it is, also for the next session; turned on, it follows again.
+        self.assertEqual(self.command("rotation", "off"), "automatic rotation: off (in tablet mode; orientation bottom-up, transform 2)")
+        self.assertEqual((self.state / "auto-rotate").read_text(), "off\n")
+        turn("right-up", [1, 2])
+        self.assertEqual(self.command("rotation", "toggle"), "automatic rotation: on (in tablet mode; orientation right-up, transform 3)")
+        self.assertEqual(self.transforms(), [1, 2, 3])
+        turn("normal", [1, 2, 3, 0])
+        self.assertFalse(config_path.exists())
+        turn("undefined", [1, 2, 3, 0])
+        turn("left-up", [1, 2, 3, 0, 1])
+        # Out of tablet mode it goes back upright.
+        self.command("tablet", "switch-off")
+        wait_for(lambda: self.transforms() == [1, 2, 3, 0, 1, 0], what="the panel upright")
+        self.assertFalse(config_path.exists())
+        turn("right-up", [1, 2, 3, 0, 1, 0])
+
+        os.kill(self.fake_hyprland_pid(), signal.SIGTERM)
+        self.assertEqual(self.proc.wait(15), 0)
+        self.assertFalse(state_path.exists())
+
+    def test_rotation_settings(self):
+        out, state_path = self.rotation_session('auto_rotate = "always"', 'rotate_output = "DP-1"')
+        wait_for(lambda: json.loads(state_path.read_text())["available"], what="the accelerometer")
+        # Always, also out of tablet mode, on the output named.
+        with open(out / "orientation", "a") as lines:
+            lines.write("right-up\n")
+        wait_for(lambda: self.transforms() == [3], what="the panel turned")
+        self.assertIn('output = "DP-1", mode = "2560x1440@144.000", position = "1920x0", scale = 1.0', self.evals()[0])
+        os.kill(self.fake_hyprland_pid(), signal.SIGTERM)
+        self.assertEqual(self.proc.wait(15), 0)
+
+        self.tearDown()
+        self.setUp()
+        out, state_path = self.rotation_session('auto_rotate = "off"')
+        self.command("tablet", "switch-on")
+        with open(out / "orientation", "a") as lines:
+            lines.write("left-up\n")
+        time.sleep(1)
+        self.assertEqual(self.evals(), [])
+        self.assertFalse(json.loads(state_path.read_text())["available"])
+        self.assertEqual(self.command("rotation"), 'automatic rotation: off (auto_rotate = "off" in the settings)')
 
     def test_services_start_without_a_report_and_restart_when_it_comes(self):
         out = self.start([("steady", ["sh", "-c", REPORT_LINE + "; exec sleep 1000"], [])], report=False, extra=["env_timeout = 0.5"])
