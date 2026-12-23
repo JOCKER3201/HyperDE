@@ -35,6 +35,14 @@ clean copies of the upstream repositories. A patch file is a plain unified
 diff relative to the component's top directory, usually with a description
 above it.
 
+`patches/dux-qt-runtime` holds two patches: `musl-thread-stack-size.patch` gives
+Qt's threads a large enough stack on musl, and `on-screen-keyboard-input.patch`
+adds the types hyper-shell's on-screen keyboard uses: `InputMethod` and
+`VirtualKeyboard` in `Quickshell.Wayland` (the input-method-unstable-v2 and
+virtual-keyboard-unstable-v1 protocols) and `AccessibleFocus` in the new
+`Quickshell.Services.AtSpi` (the focused text field of X11 applications, from
+the AT-SPI accessibility bus). DMS does not use them.
+
 mpvbackground takes no patches: it is HyperDE's own component, so changes
 to it go into its repository and the submodule moves to the commit that
 has them. Its build copies the submodule without applying anything.
@@ -117,6 +125,40 @@ A plugin with the same id in the user's own plugin directory
 (`~/.config/hyperde/dms/plugins`) wins over the bundled one. A Hyprland plugin
 has to be built against HyperDE's own Hyprland (the same build), not the
 system's.
+
+### Accessibility for hyper-shell's keyboard
+
+A hyper-shell session also turns on accessibility, so that applications tell
+the AT-SPI accessibility bus which text field has the focus; hyper-shell's
+on-screen keyboard shows itself for X11 applications on Xwayland from that
+(Wayland applications reach it through the text input protocol). The session
+starts the accessibility bus and sets its `IsEnabled` flag, which GTK, Qt,
+Chromium/Electron and Firefox read, with one D-Bus call (the
+`accessibility-bus` service: `dbus-send` to `org.a11y.Bus`, which the session
+bus activates; it exits at once and stays stopped), and puts these variables
+into Hyprland's environment and so into every application's, unless the login
+session already sets them:
+
+| Variable | Value | Read by |
+|---|---|---|
+| `QT_LINUX_ACCESSIBILITY_ALWAYS_ON` | `1` | Qt applications (they report nothing otherwise) |
+| `GNOME_ACCESSIBILITY` | `1` | Firefox, Thunderbird |
+| `ACCESSIBILITY_ENABLED` | `1` | Chromium and Electron, besides the `IsEnabled` flag |
+
+GTK 3 and GTK 4 applications report to the bus by themselves. Electron
+applications may still need `--force-renderer-accessibility`. A DMS session
+gets neither the service nor the variables.
+
+An application with accessibility on keeps a tree of its content for the bus,
+which costs some CPU time and memory, most in web browsers on large pages.
+Chromium and Electron started on Wayland with `--enable-wayland-ime` reach the
+keyboard through Wayland's text input instead.
+
+A client enables its text input again when it asks for the on-screen keyboard
+anew: GTK does so on a tap into the focused field. text-input-v3 makes that a
+reset, and HyperDE's Hyprland passes it on to the input method as one
+(`patches/hyprland/0005`), so the keyboard, hidden with its hide key, comes
+back on a tap into the field.
 
 ### The environment report
 
@@ -204,7 +246,8 @@ elements still open their right-click menu on a long press.
 The desktop shell can also be hyper-shell, Android's system interface as a
 shell of its own (a separate package): `hyperde shell hyper-shell` chooses it
 for the next session, `hyperde shell dms` goes back. The session then runs
-`hyper-shell` instead of DMS, ydotoold stays off, Hyprland lets a restarted
+`hyper-shell` instead of DMS, ydotoold stays off, accessibility is on (see
+"Accessibility for hyper-shell's keyboard"), Hyprland lets a restarted
 shell take the session lock back, and Android's keys call hyper-shell: Super
 alone or Super+Space for all apps, Super+Tab for recent apps, Super+N for the
 notifications, Super+L to lock, Super+B and Super+Shift+B to toggle and restart
@@ -320,7 +363,8 @@ image libraries (JPEG, PNG, WebP, JPEG XL, GIF, HEIF, librsvg, libzip),
 PipeWire, PAM, polkit, libmpv, GTK 4 and libadwaita. DMS needs `matugen` at
 run time; some plugins need their own programs (for example quickCapture uses
 gpu-screen-recorder, wf-recorder, ImageMagick and tesseract, and inlineKeyboard
-types through ydotool).
+types through ydotool). A hyper-shell session wants at-spi2-core (the
+accessibility bus) and `dbus-send` at run time for its on-screen keyboard.
 
 DMS's own Go tests read `DMS_CONFIG_DIR` and `HYPRLAND_CONFIG` once
 `patches/dms/0010` is applied; the patch makes them unset both, but run them
@@ -341,15 +385,18 @@ temporary directories in place of the settings directories.
 HyperDE is under the MIT license (`LICENSE`). A patch in
 `patches/<component>/` changes that component and is under the component's
 license, a copy of which lies next to it: the DMS patches under the MIT
-license (`patches/dms/LICENSE`), the dux-qt-runtime patch under the GNU LGPL
+license (`patches/dms/LICENSE`), the dux-qt-runtime patches under the GNU LGPL
 3.0 (`patches/dux-qt-runtime/LICENSE`, with the GNU GPL 3.0 it extends in
-`LICENSE-GPL`), the inlineKeyboard patches under the GNU GPL 3.0
+`LICENSE-GPL`; the Wayland protocol files inside
+`on-screen-keyboard-input.patch`, input-method-unstable-v2 and
+virtual-keyboard-unstable-v1 from wlroots and Purism, keep their own MIT-style
+notices), the inlineKeyboard patches under the GNU GPL 3.0
 (`patches/dms-plugins/inlineKeyboard/LICENSE`) and the Hyprland patches under
 Hyprland's BSD 3-Clause license (`patches/hyprland/LICENSE`). The components
-are submodules under their own licenses. The gestureNavigation plugin, HyperDE's
-own, is under the GNU GPL 3.0 or later (`dms-plugins/gestureNavigation/LICENSE`),
-as it ports GNOME Shell's window layout; its gesture thresholds and pause
-detection come from AOSP's Launcher3 under the Apache License 2.0
-(`dms-plugins/gestureNavigation/LICENSE-APACHE`).
+are submodules under their own licenses. The gestureNavigation plugin,
+HyperDE's own, is under the GNU GPL 3.0 or later
+(`dms-plugins/gestureNavigation/LICENSE`), as it ports GNOME Shell's window
+layout; its gesture thresholds and pause detection come from AOSP's Launcher3
+under the Apache License 2.0 (`dms-plugins/gestureNavigation/LICENSE-APACHE`).
 
 Version 0.0.1.

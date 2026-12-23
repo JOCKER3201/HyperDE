@@ -1,0 +1,3050 @@
+Add an input method, a virtual keyboard and AT-SPI focus tracking for an
+on-screen keyboard.
+
+Quickshell.Wayland gains two types:
+
+- InputMethod (zwp_input_method_v2) reports the text input the compositor
+  activates: its content type, surrounding text and cursor. It types with
+  commit_string, preedit and delete_surrounding_text. One object is shared by
+  the whole process, so a reload does not ask for a second input method. When
+  the compositor refuses it because another input method runs, it reports
+  "unavailable". Setting enabled to false gives the seat back; true asks
+  again. activated is also emitted when the compositor activates the active
+  text input anew.
+- VirtualKeyboard (zwp_virtual_keyboard_v1) types any text and named keys by
+  uploading keymaps of its own, as wtype does, which also reaches X11 clients
+  on Xwayland. Typed characters take keycodes in random order and leave the
+  keymap, which the compositor hands to every client, 200 ms after the last
+  key.
+
+The new module Quickshell.Services.AtSpi has AccessibleFocus. It follows the
+keyboard focus over the AT-SPI accessibility bus with plain QtDBus calls and
+tells whether an editable text has it. While it knows no focus, a caret move
+in a focused object stands in for the focus event it missed. The bus daemon
+filters its state-changed subscription down to the focused state.
+
+Both are on by default (WAYLAND_INPUT_METHOD, SERVICE_ATSPI). No new library
+is linked: the keymap is written as text, and the AT-SPI constants are copied
+by value. The protocol files input-method-unstable-v2.xml and
+virtual-keyboard-unstable-v1.xml are copied unchanged from Hyprland's tree and
+keep their own MIT-style notices.
+
+diff -ruN a/CMakeLists.txt b/CMakeLists.txt
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -64,6 +64,7 @@
+ boption(WAYLAND_WLR_LAYERSHELL "  Wlroots Layer-Shell" ON REQUIRES WAYLAND)
+ boption(WAYLAND_SESSION_LOCK "  Session Lock" ON REQUIRES WAYLAND)
+ boption(WAYLAND_TOPLEVEL_MANAGEMENT "  Foreign Toplevel Management" ON REQUIRES WAYLAND)
++boption(WAYLAND_INPUT_METHOD "  Input Method and Virtual Keyboard" ON REQUIRES WAYLAND)
+ boption(HYPRLAND "  Hyprland" ON REQUIRES WAYLAND)
+ boption(HYPRLAND_IPC "    Hyprland IPC" ON REQUIRES HYPRLAND)
+ boption(HYPRLAND_GLOBAL_SHORTCUTS "    Hyprland Global Shortcuts" ON REQUIRES HYPRLAND)
+@@ -85,6 +86,7 @@
+ boption(SERVICE_GREETD "Greetd" ${UNIX_DESKTOP})
+ boption(SERVICE_UPOWER "UPower" ${UNIX_DESKTOP})
+ boption(SERVICE_NOTIFICATIONS "Notifications" ${UNIX_DESKTOP})
++boption(SERVICE_ATSPI "AT-SPI Focus Tracking" ${UNIX_DESKTOP})
+ boption(BLUETOOTH "Bluetooth" ${UNIX_DESKTOP})
+ boption(NETWORK "Network" ${UNIX_DESKTOP})
+ 
+@@ -135,7 +137,7 @@
+ 	list(APPEND QT_PRIVDEPS WaylandClientPrivate)
+ endif()
+ 
+-if (SERVICE_STATUS_NOTIFIER OR SERVICE_MPRIS OR SERVICE_UPOWER OR SERVICE_NOTIFICATIONS OR BLUETOOTH OR NETWORK)
++if (SERVICE_STATUS_NOTIFIER OR SERVICE_MPRIS OR SERVICE_UPOWER OR SERVICE_NOTIFICATIONS OR SERVICE_ATSPI OR BLUETOOTH OR NETWORK)
+ 	set(DBUS ON)
+ endif()
+ 
+diff -ruN a/src/services/CMakeLists.txt b/src/services/CMakeLists.txt
+--- a/src/services/CMakeLists.txt
++++ b/src/services/CMakeLists.txt
+@@ -29,3 +29,7 @@
+ if (SERVICE_NOTIFICATIONS)
+ 	add_subdirectory(notifications)
+ endif()
++
++if (SERVICE_ATSPI)
++	add_subdirectory(atspi)
++endif()
+diff -ruN a/src/services/atspi/CMakeLists.txt b/src/services/atspi/CMakeLists.txt
+--- /dev/null
++++ b/src/services/atspi/CMakeLists.txt
+@@ -0,0 +1,17 @@
++qt_add_library(quickshell-service-atspi STATIC
++	focus.cpp
++)
++
++qt_add_qml_module(quickshell-service-atspi
++	URI Quickshell.Services.AtSpi
++	VERSION 0.1
++	DEPENDENCIES QtQml
++)
++
++qs_add_module_deps_light(quickshell-service-atspi quickshell-core)
++
++target_link_libraries(quickshell-service-atspi PRIVATE Qt::Qml Qt::DBus)
++qs_add_link_dependencies(quickshell-service-atspi quickshell-dbus)
++target_link_libraries(quickshell PRIVATE quickshell-service-atspiplugin)
++
++qs_module_pch(quickshell-service-atspi SET dbus)
+diff -ruN a/src/services/atspi/focus.cpp b/src/services/atspi/focus.cpp
+--- /dev/null
++++ b/src/services/atspi/focus.cpp
+@@ -0,0 +1,637 @@
++#include "focus.hpp"
++#include <array>
++#include <utility>
++
++#include <qcontainerfwd.h>
++#include <qdatetime.h>
++#include <qdbusargument.h>
++#include <qdbusconnection.h>
++#include <qdbuserror.h>
++#include <qdbusextratypes.h>
++#include <qdbusmessage.h>
++#include <qdbuspendingcall.h>
++#include <qdbusservicewatcher.h>
++#include <qlist.h>
++#include <qlogging.h>
++#include <qloggingcategory.h>
++#include <qobject.h>
++#include <qproperty.h>
++#include <qsharedpointer.h>
++#include <qstring.h>
++#include <qstringlist.h>
++#include <qtypes.h>
++#include <qvariant.h>
++#include <unistd.h>
++
++#include "../../core/logcat.hpp"
++
++namespace qs::service::atspi {
++
++namespace {
++QS_LOGGING_CATEGORY(logAtspi, "quickshell.service.atspi", QtWarningMsg);
++
++// Roles and states, by value, from at-spi2-core's atspi-constants.h (AtspiRole, AtspiStateType;
++// 2.62).
++constexpr quint32 ATSPI_ROLE_COMBO_BOX = 11;
++constexpr quint32 ATSPI_ROLE_PASSWORD_TEXT = 40;
++constexpr quint32 ATSPI_ROLE_SPIN_BUTTON = 52;
++constexpr quint32 ATSPI_ROLE_TERMINAL = 60;
++constexpr quint32 ATSPI_ROLE_TEXT = 61;
++constexpr quint32 ATSPI_ROLE_PARAGRAPH = 73;
++constexpr quint32 ATSPI_ROLE_AUTOCOMPLETE = 76;
++constexpr quint32 ATSPI_ROLE_EDITBAR = 77;
++constexpr quint32 ATSPI_ROLE_ENTRY = 79;
++constexpr quint32 ATSPI_ROLE_DOCUMENT_FRAME = 82;
++constexpr quint32 ATSPI_ROLE_SECTION = 85;
++constexpr quint32 ATSPI_ROLE_DOCUMENT_TEXT = 94;
++constexpr quint32 ATSPI_ROLE_DOCUMENT_WEB = 95;
++constexpr quint32 ATSPI_ROLE_DOCUMENT_EMAIL = 96;
++
++constexpr quint32 ATSPI_STATE_EDITABLE = 7;
++constexpr quint32 ATSPI_STATE_FOCUSED = 12;
++constexpr quint32 ATSPI_STATE_MULTI_LINE = 17;
++constexpr quint32 ATSPI_STATE_SINGLE_LINE = 26;
++
++constexpr int RETRY_INTERVAL_MS = 10000;
++// How long after a focus event caret moves of other objects are not taken for focus gains.
++constexpr qint64 CARET_FOCUS_QUIET_MS = 1000;
++
++const QString A11Y_BUS_SERVICE = QStringLiteral("org.a11y.Bus");
++const QString REGISTRY_SERVICE = QStringLiteral("org.a11y.atspi.Registry");
++const QString REGISTRY_PATH = QStringLiteral("/org/a11y/atspi/registry");
++const QString REGISTRY_INTERFACE = QStringLiteral("org.a11y.atspi.Registry");
++const QString ACCESSIBLE_INTERFACE = QStringLiteral("org.a11y.atspi.Accessible");
++const QString APPLICATION_INTERFACE = QStringLiteral("org.a11y.atspi.Application");
++const QString EDITABLE_TEXT_INTERFACE = QStringLiteral("org.a11y.atspi.EditableText");
++const QString EVENT_OBJECT_INTERFACE = QStringLiteral("org.a11y.atspi.Event.Object");
++const QString EVENT_WINDOW_INTERFACE = QStringLiteral("org.a11y.atspi.Event.Window");
++const QString PROPERTIES_INTERFACE = QStringLiteral("org.freedesktop.DBus.Properties");
++
++// The events applications are asked to send (their event listeners only send registered events).
++const std::array<QString, 3> EVENTS = {
++    QStringLiteral("object:state-changed:focused"),
++    QStringLiteral("object:text-caret-moved"),
++    QStringLiteral("window:deactivate"),
++};
++
++bool hasState(const QList<quint32>& states, quint32 state) {
++	auto word = state / 32;
++	return word < static_cast<quint32>(states.size())
++	    && (states.at(word) & (1u << (state % 32))) != 0;
++}
++
++QString roleName(quint32 role) {
++	switch (role) {
++	case ATSPI_ROLE_ENTRY: return QStringLiteral("entry");
++	case ATSPI_ROLE_PASSWORD_TEXT: return QStringLiteral("passwordText");
++	case ATSPI_ROLE_TERMINAL: return QStringLiteral("terminal");
++	case ATSPI_ROLE_TEXT: return QStringLiteral("text");
++	case ATSPI_ROLE_DOCUMENT_TEXT:
++	case ATSPI_ROLE_SECTION:
++	case ATSPI_ROLE_DOCUMENT_WEB:
++	case ATSPI_ROLE_DOCUMENT_FRAME:
++	case ATSPI_ROLE_DOCUMENT_EMAIL: return QStringLiteral("documentText");
++	case ATSPI_ROLE_PARAGRAPH: return QStringLiteral("paragraph");
++	case ATSPI_ROLE_SPIN_BUTTON: return QStringLiteral("spinButton");
++	case ATSPI_ROLE_EDITBAR: return QStringLiteral("editbar");
++	case ATSPI_ROLE_AUTOCOMPLETE: return QStringLiteral("autocomplete");
++	case ATSPI_ROLE_COMBO_BOX: return QStringLiteral("comboBox");
++	default: return QStringLiteral("other");
++	}
++}
++
++// Roles that only ever hold editable text.
++bool editableByRole(quint32 role) {
++	switch (role) {
++	case ATSPI_ROLE_ENTRY:
++	case ATSPI_ROLE_PASSWORD_TEXT:
++	case ATSPI_ROLE_TERMINAL:
++	case ATSPI_ROLE_EDITBAR:
++	case ATSPI_ROLE_AUTOCOMPLETE:
++	case ATSPI_ROLE_SPIN_BUTTON: return true;
++	default: return false;
++	}
++}
++
++// Roles that hold text, editable or not: editable only with the editable state or the EditableText
++// interface.
++bool editableWithState(quint32 role) {
++	switch (role) {
++	case ATSPI_ROLE_TEXT:
++	case ATSPI_ROLE_DOCUMENT_TEXT:
++	case ATSPI_ROLE_PARAGRAPH:
++	case ATSPI_ROLE_SECTION:
++	case ATSPI_ROLE_DOCUMENT_WEB:
++	case ATSPI_ROLE_DOCUMENT_FRAME:
++	case ATSPI_ROLE_DOCUMENT_EMAIL:
++	case ATSPI_ROLE_COMBO_BOX: return true;
++	default: return false;
++	}
++}
++
++bool multilineByRole(quint32 role) {
++	switch (role) {
++	case ATSPI_ROLE_TEXT:
++	case ATSPI_ROLE_DOCUMENT_TEXT:
++	case ATSPI_ROLE_PARAGRAPH:
++	case ATSPI_ROLE_TERMINAL:
++	case ATSPI_ROLE_SECTION:
++	case ATSPI_ROLE_DOCUMENT_WEB:
++	case ATSPI_ROLE_DOCUMENT_FRAME:
++	case ATSPI_ROLE_DOCUMENT_EMAIL: return true;
++	default: return false;
++	}
++}
++
++QDBusMessage methodCall(
++    const QString& service,
++    const QString& path,
++    const QString& interface,
++    const QString& method
++) {
++	return QDBusMessage::createMethodCall(service, path, interface, method);
++}
++
++// Calls a method asynchronously; the callback gets the reply (or the error) on the main thread,
++// unless context is destroyed first.
++template <typename Callback>
++void callAsync(
++    const QDBusConnection& connection,
++    const QDBusMessage& message,
++    QObject* context,
++    Callback callback
++) {
++	auto* watcher = new QDBusPendingCallWatcher(connection.asyncCall(message), context);
++	QObject::connect(
++	    watcher,
++	    &QDBusPendingCallWatcher::finished,
++	    context,
++	    [callback = std::move(callback)](QDBusPendingCallWatcher* watcher) {
++		    watcher->deleteLater();
++		    callback(watcher->reply());
++	    }
++	);
++}
++
++bool isError(const QDBusMessage& reply) {
++	return reply.type() != QDBusMessage::ReplyMessage || reply.arguments().isEmpty();
++}
++
++QString variantString(const QDBusMessage& reply) {
++	if (isError(reply)) return QString();
++	return reply.arguments().constFirst().value<QDBusVariant>().variant().toString();
++}
++
++} // namespace
++
++struct AccessibleFocus::Focus {
++	quint64 sequence = 0;
++	QString sender;
++	QString path;
++	quint32 pid = 0;
++	quint32 role = 0;
++	QList<quint32> states;
++	QStringList interfaces;
++	QString application;
++	QString toolkit;
++	// A caret move stands in for a focus event: the object must have the focused state.
++	bool fromCaret = false;
++	int outstanding = 0;
++};
++
++AccessibleFocus::AccessibleFocus(QObject* parent)
++    : QObject(parent)
++    , connectionName(
++          QStringLiteral("qs-atspi-")
++          + QString::number(reinterpret_cast<quintptr>(this), 16) // NOLINT
++      ) {
++	this->retryTimer.setSingleShot(true);
++	this->retryTimer.setInterval(RETRY_INTERVAL_MS);
++	QObject::connect(&this->retryTimer, &QTimer::timeout, this, &AccessibleFocus::connectToBus);
++}
++
++AccessibleFocus::~AccessibleFocus() { this->disconnectFromBus(); }
++
++void AccessibleFocus::onEnabledChanged() {
++	if (this->bEnabled) this->connectToBus();
++	else {
++		this->retryTimer.stop();
++		this->disconnectFromBus();
++	}
++
++	emit this->enabledChanged();
++}
++
++void AccessibleFocus::scheduleRetry() {
++	if (this->bEnabled && !this->retryTimer.isActive()) this->retryTimer.start();
++}
++
++void AccessibleFocus::connectToBus() {
++	if (!this->bEnabled || this->connected) return;
++
++	auto session = QDBusConnection::sessionBus();
++	if (!session.isConnected()) {
++		qCWarning(logAtspi) << "No session bus: cannot find the accessibility bus.";
++		this->scheduleRetry();
++		return;
++	}
++
++	if (this->busWatcher == nullptr) {
++		this->busWatcher = new QDBusServiceWatcher(
++		    A11Y_BUS_SERVICE,
++		    session,
++		    QDBusServiceWatcher::WatchForUnregistration,
++		    this
++		);
++
++		QObject::connect(
++		    this->busWatcher,
++		    &QDBusServiceWatcher::serviceUnregistered,
++		    this,
++		    &AccessibleFocus::onBusUnregistered
++		);
++	}
++
++	auto generation = this->generation;
++	auto message =
++	    methodCall(A11Y_BUS_SERVICE, QStringLiteral("/org/a11y/bus"), A11Y_BUS_SERVICE, "GetAddress");
++
++	callAsync(session, message, this, [this, generation](const QDBusMessage& reply) {
++		if (generation != this->generation || !this->bEnabled || this->connected) return;
++
++		if (isError(reply)) {
++			qCInfo(logAtspi) << "The accessibility bus is not available, retrying in"
++			                 << RETRY_INTERVAL_MS / 1000 << "seconds:" << reply.errorMessage();
++			this->scheduleRetry();
++			return;
++		}
++
++		this->onBusAddress(reply.arguments().constFirst().toString());
++	});
++}
++
++void AccessibleFocus::onBusAddress(const QString& address) {
++	auto connection = QDBusConnection::connectToBus(address, this->connectionName);
++	if (!connection.isConnected()) {
++		qCWarning(logAtspi) << "Could not connect to the accessibility bus at" << address << ":"
++		                    << connection.lastError().message();
++		QDBusConnection::disconnectFromBus(this->connectionName);
++		this->scheduleRetry();
++		return;
++	}
++
++	this->connected = true;
++	this->generation++;
++	auto generation = this->generation;
++
++	// Only the focused state: the bus daemon filters on the first argument (arg0='focused'),
++	// so the state changes apps send for other listeners (checked, active, ...) never reach
++	// this process.
++	connection.connect(
++	    QString(),
++	    QString(),
++	    EVENT_OBJECT_INTERFACE,
++	    QStringLiteral("StateChanged"),
++	    QStringList {QStringLiteral("focused")},
++	    QString(),
++	    this,
++	    SLOT(onStateChanged(QDBusMessage))
++	);
++
++	connection.connect(
++	    QString(),
++	    QString(),
++	    EVENT_OBJECT_INTERFACE,
++	    QStringLiteral("TextCaretMoved"),
++	    this,
++	    SLOT(onTextCaretMoved(QDBusMessage))
++	);
++
++	connection.connect(
++	    QString(),
++	    QString(),
++	    EVENT_WINDOW_INTERFACE,
++	    QStringLiteral("Deactivate"),
++	    this,
++	    SLOT(onWindowDeactivate(QDBusMessage))
++	);
++
++	auto registered = QSharedPointer<qsizetype>::create(0);
++	for (const auto& event: EVENTS) {
++		auto message = methodCall(REGISTRY_SERVICE, REGISTRY_PATH, REGISTRY_INTERFACE, "RegisterEvent");
++		message << event;
++
++		callAsync(
++		    connection,
++		    message,
++		    this,
++		    [this, generation, event, registered](const QDBusMessage& reply) {
++			    if (generation != this->generation) return;
++
++			    if (reply.type() == QDBusMessage::ErrorMessage) {
++				    qCWarning(logAtspi) << "The accessibility registry refused event" << event << ":"
++				                        << reply.errorMessage();
++				    return;
++			    }
++
++			    if ((*registered)++ == 0) {
++				    qCInfo(logAtspi) << "Tracking the focus on the accessibility bus.";
++				    this->bAvailable = true;
++			    }
++		    }
++		);
++	}
++}
++
++void AccessibleFocus::disconnectFromBus() {
++	if (!this->connected) return;
++
++	{
++		auto connection = QDBusConnection(this->connectionName);
++
++		for (const auto& event: EVENTS) {
++			auto message =
++			    methodCall(REGISTRY_SERVICE, REGISTRY_PATH, REGISTRY_INTERFACE, "DeregisterEvent");
++			message << event;
++			connection.call(message, QDBus::NoBlock);
++		}
++
++		connection.disconnect(
++		    QString(),
++		    QString(),
++		    EVENT_OBJECT_INTERFACE,
++		    QStringLiteral("StateChanged"),
++		    QStringList {QStringLiteral("focused")},
++		    QString(),
++		    this,
++		    SLOT(onStateChanged(QDBusMessage))
++		);
++
++		connection.disconnect(
++		    QString(),
++		    QString(),
++		    EVENT_OBJECT_INTERFACE,
++		    QStringLiteral("TextCaretMoved"),
++		    this,
++		    SLOT(onTextCaretMoved(QDBusMessage))
++		);
++
++		connection.disconnect(
++		    QString(),
++		    QString(),
++		    EVENT_WINDOW_INTERFACE,
++		    QStringLiteral("Deactivate"),
++		    this,
++		    SLOT(onWindowDeactivate(QDBusMessage))
++		);
++	}
++
++	QDBusConnection::disconnectFromBus(this->connectionName);
++	this->connected = false;
++	this->generation++;
++	this->senderPids.clear();
++	this->bAvailable = false;
++	this->clearFocus();
++}
++
++void AccessibleFocus::onBusUnregistered() {
++	if (!this->connected) return;
++
++	qCInfo(logAtspi) << "The accessibility bus went away.";
++	this->disconnectFromBus();
++	this->scheduleRetry();
++}
++
++bool AccessibleFocus::isCurrent(const QDBusMessage& message) const {
++	return !this->bSender.value().isEmpty() && message.service() == this->bSender.value()
++	    && message.path() == this->bObjectPath.value();
++}
++
++void AccessibleFocus::onStateChanged(const QDBusMessage& message) {
++	auto arguments = message.arguments();
++	if (arguments.size() < 2) return;
++	if (arguments.at(0).toString() != QStringLiteral("focused")) return;
++
++	this->lastFocusEventMs = QDateTime::currentMSecsSinceEpoch();
++	if (arguments.at(1).toInt() == 1) {
++		this->onFocusGained(message.service(), message.path());
++	} else if (this->isCurrent(message)) {
++		this->focusSequence++;
++		this->clearFocus();
++	}
++}
++
++void AccessibleFocus::onTextCaretMoved(const QDBusMessage& message) {
++	if (this->isCurrent(message)) {
++		emit this->caretMoved();
++		return;
++	}
++
++	// No focus known (the field had the focus before the tracking started, or its application
++	// announced none): the object whose caret the user moved stands in for a focus event, if it has
++	// the focused state. Not while a focus event is being resolved, which it would supersede.
++	if (!this->bSender.value().isEmpty()) return;
++	if (QDateTime::currentMSecsSinceEpoch() - this->lastFocusEventMs < CARET_FOCUS_QUIET_MS) return;
++	this->onFocusGained(message.service(), message.path(), true);
++}
++
++void AccessibleFocus::onWindowDeactivate(const QDBusMessage& message) {
++	// The window holds the focused object (both are in the same application): its focus is gone.
++	if (this->bSender.value().isEmpty() || message.service() != this->bSender.value()) return;
++
++	this->focusSequence++;
++	this->clearFocus();
++}
++
++void AccessibleFocus::onFocusGained(const QString& sender, const QString& path, bool fromCaret) {
++	auto sequence = ++this->focusSequence;
++
++	auto it = this->senderPids.constFind(sender);
++	if (it != this->senderPids.constEnd()) {
++		this->resolveFocus(sequence, sender, path, it.value(), fromCaret);
++		return;
++	}
++
++	auto message = methodCall(
++	    QStringLiteral("org.freedesktop.DBus"),
++	    QStringLiteral("/org/freedesktop/DBus"),
++	    QStringLiteral("org.freedesktop.DBus"),
++	    "GetConnectionUnixProcessID"
++	);
++	message << sender;
++
++	auto generation = this->generation;
++	callAsync(
++	    QDBusConnection(this->connectionName),
++	    message,
++	    this,
++	    [this, generation, sequence, sender, path, fromCaret](const QDBusMessage& reply) {
++		    if (generation != this->generation) return;
++
++		    auto pid = isError(reply) ? 0u : reply.arguments().constFirst().toUInt();
++		    if (pid != 0) this->senderPids.insert(sender, pid);
++		    if (sequence == this->focusSequence)
++			    this->resolveFocus(sequence, sender, path, pid, fromCaret);
++	    }
++	);
++}
++
++void AccessibleFocus::resolveFocus(
++    quint64 sequence,
++    const QString& sender,
++    const QString& path,
++    quint32 pid,
++    bool fromCaret
++) {
++	// This process's own Qt accessibility bridge reports the shell's own fields: they are none of our
++	// business.
++	if (pid != 0 && pid == static_cast<quint32>(getpid())) {
++		qCDebug(logAtspi) << "Ignoring a focus event of this process at" << path;
++		return;
++	}
++
++	auto connection = QDBusConnection(this->connectionName);
++	auto generation = this->generation;
++	auto focus = QSharedPointer<Focus>::create();
++	focus->sequence = sequence;
++	focus->sender = sender;
++	focus->path = path;
++	focus->pid = pid;
++	focus->fromCaret = fromCaret;
++	focus->outstanding = 4;
++
++	auto finish = [this, generation, focus]() {
++		if (--focus->outstanding > 0) return;
++		if (generation != this->generation || focus->sequence != this->focusSequence) return;
++		this->applyFocus(*focus);
++	};
++
++	callAsync(
++	    connection,
++	    methodCall(sender, path, ACCESSIBLE_INTERFACE, "GetRole"),
++	    this,
++	    [focus, finish](const QDBusMessage& reply) {
++		    if (!isError(reply)) focus->role = reply.arguments().constFirst().toUInt();
++		    finish();
++	    }
++	);
++
++	callAsync(
++	    connection,
++	    methodCall(sender, path, ACCESSIBLE_INTERFACE, "GetState"),
++	    this,
++	    [focus, finish](const QDBusMessage& reply) {
++		    if (!isError(reply)) {
++			    focus->states = qdbus_cast<QList<quint32>>(reply.arguments().constFirst());
++		    }
++		    finish();
++	    }
++	);
++
++	callAsync(
++	    connection,
++	    methodCall(sender, path, ACCESSIBLE_INTERFACE, "GetInterfaces"),
++	    this,
++	    [focus, finish](const QDBusMessage& reply) {
++		    if (!isError(reply))
++			    focus->interfaces = qdbus_cast<QStringList>(reply.arguments().constFirst());
++		    finish();
++	    }
++	);
++
++	callAsync(
++	    connection,
++	    methodCall(sender, path, ACCESSIBLE_INTERFACE, "GetApplication"),
++	    this,
++	    [this, generation, sender, focus, finish](const QDBusMessage& reply) {
++		    if (isError(reply) || generation != this->generation) {
++			    finish();
++			    return;
++		    }
++
++		    auto connection = QDBusConnection(this->connectionName);
++
++		    // (so): the application's bus name and object path.
++		    QString appSender;
++		    QDBusObjectPath appPath;
++		    const auto argument = reply.arguments().constFirst().value<QDBusArgument>();
++		    argument.beginStructure();
++		    argument >> appSender >> appPath;
++		    argument.endStructure();
++		    if (appSender.isEmpty()) appSender = sender;
++
++		    focus->outstanding += 2;
++
++		    auto toolkit = methodCall(appSender, appPath.path(), PROPERTIES_INTERFACE, "Get");
++		    toolkit << APPLICATION_INTERFACE << QStringLiteral("ToolkitName");
++		    callAsync(connection, toolkit, this, [focus, finish](const QDBusMessage& reply) {
++			    focus->toolkit = variantString(reply);
++			    finish();
++		    });
++
++		    auto name = methodCall(appSender, appPath.path(), PROPERTIES_INTERFACE, "Get");
++		    name << ACCESSIBLE_INTERFACE << QStringLiteral("Name");
++		    callAsync(connection, name, this, [focus, finish](const QDBusMessage& reply) {
++			    focus->application = variantString(reply);
++			    finish();
++		    });
++
++		    finish();
++	    }
++	);
++}
++
++void AccessibleFocus::applyFocus(const Focus& focus) {
++	if (focus.fromCaret && !hasState(focus.states, ATSPI_STATE_FOCUSED)) return;
++
++	auto editable = editableByRole(focus.role)
++	             || (editableWithState(focus.role)
++	                 && (hasState(focus.states, ATSPI_STATE_EDITABLE)
++	                     || focus.interfaces.contains(EDITABLE_TEXT_INTERFACE)));
++
++	auto multiline =
++	    hasState(focus.states, ATSPI_STATE_MULTI_LINE)
++	    || (multilineByRole(focus.role) && !hasState(focus.states, ATSPI_STATE_SINGLE_LINE));
++
++	auto role = roleName(focus.role);
++	auto changed = editable != this->bEditableFocused.value() || role != this->bRole.value()
++	            || focus.sender != this->bSender.value() || focus.path != this->bObjectPath.value();
++
++	qCDebug(logAtspi) << "Focus on" << focus.path << "of" << focus.application << "(" << focus.toolkit
++	                  << "pid" << focus.pid << ") role" << role << "editable" << editable;
++
++	Qt::beginPropertyUpdateGroup();
++	this->bSender = focus.sender;
++	this->bObjectPath = focus.path;
++	this->bRole = role;
++	this->bEditableFocused = editable;
++	this->bPassword = focus.role == ATSPI_ROLE_PASSWORD_TEXT;
++	this->bMultiline = editable && multiline;
++	this->bApplication = focus.application;
++	this->bToolkit = focus.toolkit;
++	this->bPid = focus.pid;
++	Qt::endPropertyUpdateGroup();
++
++	if (changed) emit this->focusChanged();
++}
++
++void AccessibleFocus::clearFocus() {
++	if (this->bSender.value().isEmpty()) return;
++
++	Qt::beginPropertyUpdateGroup();
++	this->bSender = QString();
++	this->bObjectPath = QString();
++	this->bRole = QString();
++	this->bEditableFocused = false;
++	this->bPassword = false;
++	this->bMultiline = false;
++	this->bApplication = QString();
++	this->bToolkit = QString();
++	this->bPid = 0;
++	Qt::endPropertyUpdateGroup();
++
++	emit this->focusLost();
++	emit this->focusChanged();
++}
++
++} // namespace qs::service::atspi
+diff -ruN a/src/services/atspi/focus.hpp b/src/services/atspi/focus.hpp
+--- /dev/null
++++ b/src/services/atspi/focus.hpp
+@@ -0,0 +1,163 @@
++#pragma once
++
++#include <qdbusmessage.h>
++#include <qhash.h>
++#include <qobject.h>
++#include <qproperty.h>
++#include <qqmlintegration.h>
++#include <qstring.h>
++#include <qtclasshelpermacros.h>
++#include <qtimer.h>
++#include <qtmetamacros.h>
++#include <qtypes.h>
++
++class QDBusServiceWatcher;
++
++namespace qs::service::atspi {
++
++///! The text field focused in another application, from the AT-SPI accessibility bus
++/// Follows the keyboard focus inside applications through the AT-SPI accessibility bus and tells
++/// whether it is on an editable text: this covers applications the compositor cannot report a text
++/// input for, such as X11 applications on Xwayland. GTK applications report their focus by
++/// themselves; Qt applications do once the session turns accessibility on
++/// (`QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1`, or the `org.a11y.Status` `IsEnabled` flag), and Chromium
++/// and Electron applications once that flag is set.
++///
++/// Events of this process (its own Qt accessibility bridge) are ignored, so the shell's own fields
++/// never show up here. Wayland applications that also report to the accessibility bus cannot be
++/// told apart from X11 ones.
++///
++/// ```qml
++/// Binding { target: AccessibleFocus; property: "enabled"; value: true }
++/// Text {
++///   text: AccessibleFocus.editableFocused ? `typing into ${AccessibleFocus.application}` : ""
++/// }
++/// ```
++///
++/// > [!NOTE] Needs the accessibility bus (at-spi2-core): the session bus must provide
++/// > `org.a11y.Bus`.
++class AccessibleFocus: public QObject {
++	Q_OBJECT;
++	QML_ELEMENT;
++	QML_SINGLETON;
++	// clang-format off
++	/// If the focus is tracked. Defaults to false; while true the object connects to the
++	/// accessibility bus (retrying every 10 seconds while it cannot) and asks applications for their
++	/// focus events.
++	Q_PROPERTY(bool enabled READ default WRITE default NOTIFY enabledChanged BINDABLE bindableEnabled);
++	/// If the object is connected to the accessibility bus and registered for focus events.
++	Q_PROPERTY(bool available READ default NOTIFY availableChanged BINDABLE bindableAvailable);
++	/// If an editable text has the keyboard focus in some application: an entry, a password entry, a
++	/// terminal, a spin button, an editable combo box or an editable text area or document.
++	Q_PROPERTY(bool editableFocused READ default NOTIFY editableFocusedChanged BINDABLE bindableEditableFocused);
++	/// The role of the focused object: `"entry"`, `"passwordText"`, `"terminal"`, `"text"`,
++	/// `"documentText"` (also editable sections and web, frame or email documents), `"paragraph"`,
++	/// `"spinButton"`, `"editbar"`, `"autocomplete"`, `"comboBox"`, `"other"`, or `""` when nothing
++	/// has the focus.
++	Q_PROPERTY(QString role READ default NOTIFY roleChanged BINDABLE bindableRole);
++	/// If the focused object is a password entry.
++	Q_PROPERTY(bool password READ default NOTIFY passwordChanged BINDABLE bindablePassword);
++	/// If the focused object takes several lines of text.
++	Q_PROPERTY(bool multiline READ default NOTIFY multilineChanged BINDABLE bindableMultiline);
++	/// The accessible name of the focused object's application.
++	Q_PROPERTY(QString application READ default NOTIFY applicationChanged BINDABLE bindableApplication);
++	/// The toolkit of the focused object's application, as it names itself (`"GTK"`, `"Qt"`,
++	/// `"Chromium"`, ...).
++	Q_PROPERTY(QString toolkit READ default NOTIFY toolkitChanged BINDABLE bindableToolkit);
++	/// The process ID of the focused object's application, 0 when unknown.
++	Q_PROPERTY(quint32 pid READ default NOTIFY pidChanged BINDABLE bindablePid);
++	/// The bus name of the focused object's application on the accessibility bus.
++	Q_PROPERTY(QString sender READ default NOTIFY focusChanged BINDABLE bindableSender);
++	/// The object path of the focused object on the accessibility bus.
++	Q_PROPERTY(QString objectPath READ default NOTIFY focusChanged BINDABLE bindableObjectPath);
++	// clang-format on
++
++public:
++	explicit AccessibleFocus(QObject* parent = nullptr);
++	~AccessibleFocus() override;
++	Q_DISABLE_COPY_MOVE(AccessibleFocus);
++
++	[[nodiscard]] QBindable<bool> bindableEnabled() { return &this->bEnabled; }
++	[[nodiscard]] QBindable<bool> bindableAvailable() const { return &this->bAvailable; }
++	[[nodiscard]] QBindable<bool> bindableEditableFocused() const { return &this->bEditableFocused; }
++	[[nodiscard]] QBindable<QString> bindableRole() const { return &this->bRole; }
++	[[nodiscard]] QBindable<bool> bindablePassword() const { return &this->bPassword; }
++	[[nodiscard]] QBindable<bool> bindableMultiline() const { return &this->bMultiline; }
++	[[nodiscard]] QBindable<QString> bindableApplication() const { return &this->bApplication; }
++	[[nodiscard]] QBindable<QString> bindableToolkit() const { return &this->bToolkit; }
++	[[nodiscard]] QBindable<quint32> bindablePid() const { return &this->bPid; }
++	[[nodiscard]] QBindable<QString> bindableSender() const { return &this->bSender; }
++	[[nodiscard]] QBindable<QString> bindableObjectPath() const { return &this->bObjectPath; }
++
++signals:
++	void enabledChanged();
++	void availableChanged();
++	void editableFocusedChanged();
++	void roleChanged();
++	void passwordChanged();
++	void multilineChanged();
++	void applicationChanged();
++	void toolkitChanged();
++	void pidChanged();
++	/// The focused object changed, or whether it is editable, or its role.
++	void focusChanged();
++	/// The caret moved in the focused object (the user touched or typed into the field again). While
++	/// no focused object is known (the tracking started after the field got the focus), a caret move
++	/// in an object that has the focused state makes it the focused object instead (focusChanged).
++	void caretMoved();
++	/// The focused object lost the focus, or its window was deactivated.
++	void focusLost();
++
++private slots:
++	void onStateChanged(const QDBusMessage& message);
++	void onTextCaretMoved(const QDBusMessage& message);
++	void onWindowDeactivate(const QDBusMessage& message);
++	void onBusUnregistered();
++
++private:
++	struct Focus;
++
++	void onEnabledChanged();
++	void connectToBus();
++	void onBusAddress(const QString& address);
++	void disconnectFromBus();
++	void scheduleRetry();
++	void onFocusGained(const QString& sender, const QString& path, bool fromCaret = false);
++	void resolveFocus(
++	    quint64 sequence,
++	    const QString& sender,
++	    const QString& path,
++	    quint32 pid,
++	    bool fromCaret
++	);
++	void applyFocus(const Focus& focus);
++	void clearFocus();
++	[[nodiscard]] bool isCurrent(const QDBusMessage& message) const;
++
++	QString connectionName;
++	bool connected = false;
++	// Bumped on every connect and disconnect: replies of an older connection are dropped.
++	quint64 generation = 0;
++	quint64 focusSequence = 0;
++	// When the last focus event came, for caret moves that stand in for one.
++	qint64 lastFocusEventMs = 0;
++	QHash<QString, quint32> senderPids;
++	QTimer retryTimer;
++	QDBusServiceWatcher* busWatcher = nullptr;
++
++	// clang-format off
++	Q_OBJECT_BINDABLE_PROPERTY(AccessibleFocus, bool, bEnabled, &AccessibleFocus::onEnabledChanged);
++	Q_OBJECT_BINDABLE_PROPERTY(AccessibleFocus, bool, bAvailable, &AccessibleFocus::availableChanged);
++	Q_OBJECT_BINDABLE_PROPERTY(AccessibleFocus, bool, bEditableFocused, &AccessibleFocus::editableFocusedChanged);
++	Q_OBJECT_BINDABLE_PROPERTY(AccessibleFocus, QString, bRole, &AccessibleFocus::roleChanged);
++	Q_OBJECT_BINDABLE_PROPERTY(AccessibleFocus, bool, bPassword, &AccessibleFocus::passwordChanged);
++	Q_OBJECT_BINDABLE_PROPERTY(AccessibleFocus, bool, bMultiline, &AccessibleFocus::multilineChanged);
++	Q_OBJECT_BINDABLE_PROPERTY(AccessibleFocus, QString, bApplication, &AccessibleFocus::applicationChanged);
++	Q_OBJECT_BINDABLE_PROPERTY(AccessibleFocus, QString, bToolkit, &AccessibleFocus::toolkitChanged);
++	Q_OBJECT_BINDABLE_PROPERTY(AccessibleFocus, quint32, bPid, &AccessibleFocus::pidChanged);
++	Q_OBJECT_BINDABLE_PROPERTY(AccessibleFocus, QString, bSender);
++	Q_OBJECT_BINDABLE_PROPERTY(AccessibleFocus, QString, bObjectPath);
++	// clang-format on
++};
++
++} // namespace qs::service::atspi
+diff -ruN a/src/services/atspi/module.md b/src/services/atspi/module.md
+--- /dev/null
++++ b/src/services/atspi/module.md
+@@ -0,0 +1,6 @@
++name = "Quickshell.Services.AtSpi"
++description = "AT-SPI accessibility bus: which text field has the focus"
++headers = [
++	"focus.hpp",
++]
++-----
+diff -ruN a/src/wayland/CMakeLists.txt b/src/wayland/CMakeLists.txt
+--- a/src/wayland/CMakeLists.txt
++++ b/src/wayland/CMakeLists.txt
+@@ -145,6 +145,11 @@
+ 	add_subdirectory(hyprland)
+ endif()
+ 
++if (WAYLAND_INPUT_METHOD)
++	add_subdirectory(input_method)
++	list(APPEND WAYLAND_MODULES Quickshell.Wayland._InputMethod)
++endif()
++
+ add_subdirectory(background_effect)
+ list(APPEND WAYLAND_MODULES Quickshell.Wayland._BackgroundEffect)
+ 
+diff -ruN a/src/wayland/input_method/CMakeLists.txt b/src/wayland/input_method/CMakeLists.txt
+--- /dev/null
++++ b/src/wayland/input_method/CMakeLists.txt
+@@ -0,0 +1,26 @@
++qt_add_library(quickshell-wayland-input-method STATIC
++	proto.cpp
++	keymap.cpp
++	input_method.cpp
++	virtual_keyboard.cpp
++)
++
++qt_add_qml_module(quickshell-wayland-input-method
++	URI Quickshell.Wayland._InputMethod
++	VERSION 0.1
++	DEPENDENCIES QtQml
++)
++
++qs_add_module_deps_light(quickshell-wayland-input-method quickshell-core)
++
++wl_proto(wlp-input-method input-method-unstable-v2 "${CMAKE_CURRENT_SOURCE_DIR}")
++wl_proto(wlp-virtual-keyboard virtual-keyboard-unstable-v1 "${CMAKE_CURRENT_SOURCE_DIR}")
++
++target_link_libraries(quickshell-wayland-input-method PRIVATE
++	Qt::Quick Qt::WaylandClient Qt::WaylandClientPrivate wayland-client
++	wlp-input-method wlp-virtual-keyboard
++)
++
++qs_module_pch(quickshell-wayland-input-method SET large)
++
++target_link_libraries(quickshell PRIVATE quickshell-wayland-input-methodplugin)
+diff -ruN a/src/wayland/input_method/input-method-unstable-v2.xml b/src/wayland/input_method/input-method-unstable-v2.xml
+--- /dev/null
++++ b/src/wayland/input_method/input-method-unstable-v2.xml
+@@ -0,0 +1,494 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="input_method_unstable_v2">
++
++  <copyright>
++    Copyright © 2008-2011 Kristian Høgsberg
++    Copyright © 2010-2011 Intel Corporation
++    Copyright © 2012-2013 Collabora, Ltd.
++    Copyright © 2012, 2013 Intel Corporation
++    Copyright © 2015, 2016 Jan Arne Petersen
++    Copyright © 2017, 2018 Red Hat, Inc.
++    Copyright © 2018       Purism SPC
++
++    Permission is hereby granted, free of charge, to any person obtaining a
++    copy of this software and associated documentation files (the "Software"),
++    to deal in the Software without restriction, including without limitation
++    the rights to use, copy, modify, merge, publish, distribute, sublicense,
++    and/or sell copies of the Software, and to permit persons to whom the
++    Software is furnished to do so, subject to the following conditions:
++
++    The above copyright notice and this permission notice (including the next
++    paragraph) shall be included in all copies or substantial portions of the
++    Software.
++
++    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++    DEALINGS IN THE SOFTWARE.
++  </copyright>
++
++  <description summary="Protocol for creating input methods">
++    This protocol allows applications to act as input methods for compositors.
++
++    An input method context is used to manage the state of the input method.
++
++    Text strings are UTF-8 encoded, their indices and lengths are in bytes.
++
++    This document adheres to the RFC 2119 when using words like "must",
++    "should", "may", etc.
++
++    Warning! The protocol described in this file is experimental and
++    backward incompatible changes may be made. Backward compatible changes
++    may be added together with the corresponding interface version bump.
++    Backward incompatible changes are done by bumping the version number in
++    the protocol and interface names and resetting the interface version.
++    Once the protocol is to be declared stable, the 'z' prefix and the
++    version number in the protocol and interface names are removed and the
++    interface version number is reset.
++  </description>
++
++  <interface name="zwp_input_method_v2" version="1">
++    <description summary="input method">
++      An input method object allows for clients to compose text.
++
++      The objects connects the client to a text input in an application, and
++      lets the client to serve as an input method for a seat.
++
++      The zwp_input_method_v2 object can occupy two distinct states: active and
++      inactive. In the active state, the object is associated to and
++      communicates with a text input. In the inactive state, there is no
++      associated text input, and the only communication is with the compositor.
++      Initially, the input method is in the inactive state.
++
++      Requests issued in the inactive state must be accepted by the compositor.
++      Because of the serial mechanism, and the state reset on activate event,
++      they will not have any effect on the state of the next text input.
++
++      There must be no more than one input method object per seat.
++    </description>
++
++    <enum name="error">
++      <entry name="role" value="0" summary="wl_surface has another role"/>
++    </enum>
++
++    <event name="activate">
++      <description summary="input method has been requested">
++        Notification that a text input focused on this seat requested the input
++        method to be activated.
++
++        This event serves the purpose of providing the compositor with an
++        active input method.
++
++        This event resets all state associated with previous enable, disable,
++        surrounding_text, text_change_cause, and content_type events, as well
++        as the state associated with set_preedit_string, commit_string, and
++        delete_surrounding_text requests. In addition, it marks the
++        zwp_input_method_v2 object as active, and makes any existing
++        zwp_input_popup_surface_v2 objects visible.
++
++        The surrounding_text, and content_type events must follow before the
++        next done event if the text input supports the respective
++        functionality.
++
++        State set with this event is double-buffered. It will get applied on
++        the next zwp_input_method_v2.done event, and stay valid until changed.
++      </description>
++    </event>
++
++    <event name="deactivate">
++      <description summary="deactivate event">
++        Notification that no focused text input currently needs an active 
++        input method on this seat.
++
++        This event marks the zwp_input_method_v2 object as inactive. The
++        compositor must make all existing zwp_input_popup_surface_v2 objects
++        invisible until the next activate event.
++
++        State set with this event is double-buffered. It will get applied on
++        the next zwp_input_method_v2.done event, and stay valid until changed.
++      </description>
++    </event>
++
++    <event name="surrounding_text">
++      <description summary="surrounding text event">
++        Updates the surrounding plain text around the cursor, excluding the
++        preedit text.
++
++        If any preedit text is present, it is replaced with the cursor for the
++        purpose of this event.
++
++        The argument text is a buffer containing the preedit string, and must
++        include the cursor position, and the complete selection. It should
++        contain additional characters before and after these. There is a
++        maximum length of wayland messages, so text can not be longer than 4000
++        bytes.
++
++        cursor is the byte offset of the cursor within the text buffer.
++
++        anchor is the byte offset of the selection anchor within the text
++        buffer. If there is no selected text, anchor must be the same as
++        cursor.
++
++        If this event does not arrive before the first done event, the input
++        method may assume that the text input does not support this
++        functionality and ignore following surrounding_text events.
++
++        Values set with this event are double-buffered. They will get applied
++        and set to initial values on the next zwp_input_method_v2.done
++        event.
++
++        The initial state for affected fields is empty, meaning that the text
++        input does not support sending surrounding text. If the empty values
++        get applied, subsequent attempts to change them may have no effect.
++      </description>
++      <arg name="text" type="string"/>
++      <arg name="cursor" type="uint"/>
++      <arg name="anchor" type="uint"/>
++    </event>
++
++    <event name="text_change_cause">
++      <description summary="indicates the cause of surrounding text change">
++        Tells the input method why the text surrounding the cursor changed.
++
++        Whenever the client detects an external change in text, cursor, or
++        anchor position, it must issue this request to the compositor. This
++        request is intended to give the input method a chance to update the
++        preedit text in an appropriate way, e.g. by removing it when the user
++        starts typing with a keyboard.
++
++        cause describes the source of the change.
++
++        The value set with this event is double-buffered. It will get applied
++        and set to its initial value on the next zwp_input_method_v2.done
++        event.
++
++        The initial value of cause is input_method.
++      </description>
++      <arg name="cause" type="uint" enum="zwp_text_input_v3.change_cause"/>
++    </event>
++
++    <event name="content_type">
++      <description summary="content purpose and hint">
++        Indicates the content type and hint for the current
++        zwp_input_method_v2 instance.
++
++        Values set with this event are double-buffered. They will get applied
++        on the next zwp_input_method_v2.done event.
++
++        The initial value for hint is none, and the initial value for purpose
++        is normal.
++      </description>
++      <arg name="hint" type="uint" enum="zwp_text_input_v3.content_hint"/>
++      <arg name="purpose" type="uint" enum="zwp_text_input_v3.content_purpose"/>
++    </event>
++
++    <event name="done">
++      <description summary="apply state">
++        Atomically applies state changes recently sent to the client.
++
++        The done event establishes and updates the state of the client, and
++        must be issued after any changes to apply them.
++
++        Text input state (content purpose, content hint, surrounding text, and
++        change cause) is conceptually double-buffered within an input method
++        context.
++
++        Events modify the pending state, as opposed to the current state in use
++        by the input method. A done event atomically applies all pending state,
++        replacing the current state. After done, the new pending state is as
++        documented for each related request.
++
++        Events must be applied in the order of arrival.
++
++        Neither current nor pending state are modified unless noted otherwise.
++      </description>
++    </event>
++
++    <request name="commit_string">
++      <description summary="commit string">
++        Send the commit string text for insertion to the application.
++
++        Inserts a string at current cursor position (see commit event
++        sequence). The string to commit could be either just a single character
++        after a key press or the result of some composing.
++
++        The argument text is a buffer containing the string to insert. There is
++        a maximum length of wayland messages, so text can not be longer than
++        4000 bytes.
++
++        Values set with this event are double-buffered. They must be applied
++        and reset to initial on the next zwp_text_input_v3.commit request.
++
++        The initial value of text is an empty string.
++      </description>
++      <arg name="text" type="string"/>
++    </request>
++
++    <request name="set_preedit_string">
++      <description summary="pre-edit string">
++        Send the pre-edit string text to the application text input.
++
++        Place a new composing text (pre-edit) at the current cursor position.
++        Any previously set composing text must be removed. Any previously
++        existing selected text must be removed. The cursor is moved to a new
++        position within the preedit string.
++
++        The argument text is a buffer containing the preedit string. There is
++        a maximum length of wayland messages, so text can not be longer than
++        4000 bytes.
++
++        The arguments cursor_begin and cursor_end are counted in bytes relative
++        to the beginning of the submitted string buffer. Cursor should be
++        hidden by the text input when both are equal to -1.
++
++        cursor_begin indicates the beginning of the cursor. cursor_end
++        indicates the end of the cursor. It may be equal or different than
++        cursor_begin.
++
++        Values set with this event are double-buffered. They must be applied on
++        the next zwp_input_method_v2.commit event.
++
++        The initial value of text is an empty string. The initial value of
++        cursor_begin, and cursor_end are both 0.
++      </description>
++      <arg name="text" type="string"/>
++      <arg name="cursor_begin" type="int"/>
++      <arg name="cursor_end" type="int"/>
++    </request>
++
++    <request name="delete_surrounding_text">
++      <description summary="delete text">
++        Remove the surrounding text.
++
++        before_length and after_length are the number of bytes before and after
++        the current cursor index (excluding the preedit text) to delete.
++
++        If any preedit text is present, it is replaced with the cursor for the
++        purpose of this event. In effect before_length is counted from the
++        beginning of preedit text, and after_length from its end (see commit
++        event sequence).
++
++        Values set with this event are double-buffered. They must be applied
++        and reset to initial on the next zwp_input_method_v2.commit request.
++
++        The initial values of both before_length and after_length are 0.
++      </description>
++      <arg name="before_length" type="uint"/>
++      <arg name="after_length" type="uint"/>
++    </request>
++
++    <request name="commit">
++      <description summary="apply state">
++        Apply state changes from commit_string, set_preedit_string and
++        delete_surrounding_text requests.
++
++        The state relating to these events is double-buffered, and each one
++        modifies the pending state. This request replaces the current state
++        with the pending state.
++
++        The connected text input is expected to proceed by evaluating the
++        changes in the following order:
++
++        1. Replace existing preedit string with the cursor.
++        2. Delete requested surrounding text.
++        3. Insert commit string with the cursor at its end.
++        4. Calculate surrounding text to send.
++        5. Insert new preedit text in cursor position.
++        6. Place cursor inside preedit text.
++
++        The serial number reflects the last state of the zwp_input_method_v2
++        object known to the client. The value of the serial argument must be
++        equal to the number of done events already issued by that object. When
++        the compositor receives a commit request with a serial different than
++        the number of past done events, it must proceed as normal, except it
++        should not change the current state of the zwp_input_method_v2 object.
++      </description>
++      <arg name="serial" type="uint"/>
++    </request>
++
++    <request name="get_input_popup_surface">
++      <description summary="create popup surface">
++        Creates a new zwp_input_popup_surface_v2 object wrapping a given
++        surface.
++
++        The surface gets assigned the "input_popup" role. If the surface
++        already has an assigned role, the compositor must issue a protocol
++        error.
++      </description>
++      <arg name="id" type="new_id" interface="zwp_input_popup_surface_v2"/>
++      <arg name="surface" type="object" interface="wl_surface"/>
++    </request>
++
++    <request name="grab_keyboard">
++      <description summary="grab hardware keyboard">
++        Allow an input method to receive hardware keyboard input and process
++        key events to generate text events (with pre-edit) over the wire. This
++        allows input methods which compose multiple key events for inputting
++        text like it is done for CJK languages.
++
++        The compositor should send all keyboard events on the seat to the grab
++        holder via the returned wl_keyboard object. Nevertheless, the
++        compositor may decide not to forward any particular event. The
++        compositor must not further process any event after it has been
++        forwarded to the grab holder.
++
++        Releasing the resulting wl_keyboard object releases the grab.
++      </description>
++      <arg name="keyboard" type="new_id"
++        interface="zwp_input_method_keyboard_grab_v2"/>
++    </request>
++
++    <event name="unavailable">
++      <description summary="input method unavailable">
++        The input method ceased to be available.
++
++        The compositor must issue this event as the only event on the object if
++        there was another input_method object associated with the same seat at
++        the time of its creation.
++
++        The compositor must issue this request when the object is no longer
++        usable, e.g. due to seat removal.
++
++        The input method context becomes inert and should be destroyed after
++        deactivation is handled. Any further requests and events except for the
++        destroy request must be ignored.
++      </description>
++    </event>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the text input">
++        Destroys the zwp_text_input_v2 object and any associated child
++        objects, i.e. zwp_input_popup_surface_v2 and
++        zwp_input_method_keyboard_grab_v2.
++      </description>
++    </request>
++  </interface>
++
++  <interface name="zwp_input_popup_surface_v2" version="1">
++    <description summary="popup surface">
++      This interface marks a surface as a popup for interacting with an input
++      method.
++
++      The compositor should place it near the active text input area. It must
++      be visible if and only if the input method is in the active state.
++
++      The client must not destroy the underlying wl_surface while the
++      zwp_input_popup_surface_v2 object exists.
++    </description>
++
++    <event name="text_input_rectangle">
++      <description summary="set text input area position">
++        Notify about the position of the area of the text input expressed as a
++        rectangle in surface local coordinates.
++
++        This is a hint to the input method telling it the relative position of
++        the text being entered.
++      </description>
++      <arg name="x" type="int"/>
++      <arg name="y" type="int"/>
++      <arg name="width" type="int"/>
++      <arg name="height" type="int"/>
++    </event>
++
++    <request name="destroy" type="destructor"/>
++  </interface>
++
++  <interface name="zwp_input_method_keyboard_grab_v2" version="1">
++    <!-- Closely follows wl_keyboard version 6 -->
++    <description summary="keyboard grab">
++      The zwp_input_method_keyboard_grab_v2 interface represents an exclusive
++      grab of the wl_keyboard interface associated with the seat.
++    </description>
++
++    <event name="keymap">
++      <description summary="keyboard mapping">
++        This event provides a file descriptor to the client which can be
++        memory-mapped to provide a keyboard mapping description.
++      </description>
++      <arg name="format" type="uint" enum="wl_keyboard.keymap_format"
++        summary="keymap format"/>
++      <arg name="fd" type="fd" summary="keymap file descriptor"/>
++      <arg name="size" type="uint" summary="keymap size, in bytes"/>
++    </event>
++
++    <event name="key">
++      <description summary="key event">
++        A key was pressed or released.
++        The time argument is a timestamp with millisecond granularity, with an
++        undefined base.
++      </description>
++      <arg name="serial" type="uint" summary="serial number of the key event"/>
++      <arg name="time" type="uint" summary="timestamp with millisecond granularity"/>
++      <arg name="key" type="uint" summary="key that produced the event"/>
++      <arg name="state" type="uint" enum="wl_keyboard.key_state"
++        summary="physical state of the key"/>
++    </event>
++
++    <event name="modifiers">
++      <description summary="modifier and group state">
++        Notifies clients that the modifier and/or group state has changed, and
++        it should update its local state.
++      </description>
++      <arg name="serial" type="uint" summary="serial number of the modifiers event"/>
++      <arg name="mods_depressed" type="uint" summary="depressed modifiers"/>
++      <arg name="mods_latched" type="uint" summary="latched modifiers"/>
++      <arg name="mods_locked" type="uint" summary="locked modifiers"/>
++      <arg name="group" type="uint" summary="keyboard layout"/>
++    </event>
++
++    <request name="release" type="destructor">
++      <description summary="release the grab object"/>
++    </request>
++
++    <event name="repeat_info">
++      <description summary="repeat rate and delay">
++        Informs the client about the keyboard's repeat rate and delay.
++
++        This event is sent as soon as the zwp_input_method_keyboard_grab_v2
++        object has been created, and is guaranteed to be received by the
++        client before any key press event.
++
++        Negative values for either rate or delay are illegal. A rate of zero
++        will disable any repeating (regardless of the value of delay).
++
++        This event can be sent later on as well with a new value if necessary,
++        so clients should continue listening for the event past the creation
++        of zwp_input_method_keyboard_grab_v2.
++      </description>
++      <arg name="rate" type="int"
++	   summary="the rate of repeating keys in characters per second"/>
++      <arg name="delay" type="int"
++	   summary="delay in milliseconds since key down until repeating starts"/>
++    </event>
++  </interface>
++
++  <interface name="zwp_input_method_manager_v2" version="1">
++    <description summary="input method manager">
++      The input method manager allows the client to become the input method on
++      a chosen seat.
++
++      No more than one input method must be associated with any seat at any
++      given time.
++    </description>
++
++    <request name="get_input_method">
++      <description summary="request an input method object">
++        Request a new input zwp_input_method_v2 object associated with a given
++        seat.
++      </description>
++      <arg name="seat" type="object" interface="wl_seat"/>
++      <arg name="input_method" type="new_id" interface="zwp_input_method_v2"/>
++    </request>
++
++    <request name="destroy" type="destructor">
++      <description summary="destroy the input method manager">
++        Destroys the zwp_input_method_manager_v2 object.
++
++        The zwp_input_method_v2 objects originating from it remain valid.
++      </description>
++    </request>
++  </interface>
++</protocol>
+diff -ruN a/src/wayland/input_method/input_method.cpp b/src/wayland/input_method/input_method.cpp
+--- /dev/null
++++ b/src/wayland/input_method/input_method.cpp
+@@ -0,0 +1,197 @@
++#include "input_method.hpp"
++
++#include <qlogging.h>
++#include <qobject.h>
++#include <qproperty.h>
++#include <qstring.h>
++#include <qtmetamacros.h>
++#include <qtypes.h>
++
++#include "proto.hpp"
++
++namespace qs::wayland::input_method {
++
++InputMethod::InputMethod(QObject* parent): QObject(parent) { this->bind(); }
++
++InputMethod::~InputMethod() { this->releaseHandle(); }
++
++void InputMethod::setEnabled(bool enabled) {
++	if (enabled == this->mEnabled) return;
++	this->mEnabled = enabled;
++
++	if (enabled) {
++		this->bind();
++	} else {
++		this->releaseHandle();
++		this->setUnavailable(QStringLiteral("disabled"));
++	}
++
++	emit this->enabledChanged();
++}
++
++void InputMethod::bind() {
++	if (this->handle != nullptr) return;
++
++	if (!impl::isWaylandPlatform()) {
++		this->setUnavailable(QStringLiteral("protocol"));
++		return;
++	}
++
++	auto* manager = impl::InputMethodManager::instance();
++	if (manager == nullptr) {
++		qCWarning(
++		    logInputMethod
++		) << "The compositor has no zwp_input_method_manager_v2: no input method.";
++		this->setUnavailable(QStringLiteral("protocol"));
++		return;
++	}
++
++	auto* seat = impl::defaultSeat();
++	if (seat == nullptr) {
++		qCWarning(logInputMethod) << "No seat: no input method.";
++		this->setUnavailable(QStringLiteral("seat"));
++		return;
++	}
++
++	this->handle = manager->acquire(seat);
++	this->seenActivations = this->handle->activations();
++
++	QObject::connect(this->handle, &impl::InputMethodHandle::done, this, &InputMethod::onDone);
++	QObject::connect(
++	    this->handle,
++	    &impl::InputMethodHandle::unavailable,
++	    this,
++	    &InputMethod::onUnavailable
++	);
++	QObject::connect(
++	    manager,
++	    &impl::InputMethodManager::activeChanged,
++	    this,
++	    &InputMethod::onManagerActiveChanged,
++	    Qt::UniqueConnection
++	);
++
++	if (this->handle->isUnavailable()) {
++		this->setUnavailable(QStringLiteral("taken"));
++		this->releaseHandle();
++		return;
++	}
++
++	this->bUnavailableReason = QString();
++	this->bAvailable = true;
++	// Another engine's object (before a reload) may already have received state.
++	if (this->handle->serial() != 0) this->onDone();
++}
++
++void InputMethod::releaseHandle() {
++	if (this->handle == nullptr) return;
++
++	QObject::disconnect(this->handle, nullptr, this, nullptr);
++	if (auto* manager = impl::InputMethodManager::instance()) manager->release(this->handle);
++	this->handle = nullptr;
++}
++
++void InputMethod::setUnavailable(const QString& reason) {
++	auto wasActive = this->bActive.value();
++	this->warnedInactive = false;
++
++	Qt::beginPropertyUpdateGroup();
++	this->bUnavailableReason = reason;
++	this->bAvailable = false;
++	this->bActive = false;
++	this->bContentHint = 0;
++	this->bContentPurpose = 0;
++	this->bSurroundingText = QString();
++	this->bCursor = -1;
++	this->bAnchor = -1;
++	this->bTextChangeCause = 0;
++	Qt::endPropertyUpdateGroup();
++
++	if (wasActive) emit this->deactivated();
++}
++
++void InputMethod::onDone() {
++	const auto& state = this->handle->state();
++	auto wasActive = this->bActive.value();
++	auto reactivated = this->handle->activations() != this->seenActivations;
++	this->seenActivations = this->handle->activations();
++
++	Qt::beginPropertyUpdateGroup();
++	this->bActive = state.active;
++	this->bContentHint = static_cast<int>(state.contentHint);
++	this->bContentPurpose = static_cast<int>(state.contentPurpose);
++	this->bSurroundingText = state.surroundingText;
++	this->bCursor = state.cursor;
++	this->bAnchor = state.anchor;
++	this->bTextChangeCause = static_cast<int>(state.textChangeCause);
++	this->bSerial = this->handle->serial();
++	Qt::endPropertyUpdateGroup();
++
++	if (state.active != wasActive) {
++		this->warnedInactive = false;
++		if (state.active) emit this->activated();
++		else emit this->deactivated();
++	} else if (state.active && reactivated) {
++		emit this->activated();
++	}
++
++	emit this->done();
++}
++
++void InputMethod::onUnavailable() {
++	this->setUnavailable(QStringLiteral("taken"));
++	this->releaseHandle();
++	emit this->unavailable();
++}
++
++void InputMethod::onManagerActiveChanged() {
++	if (this->handle == nullptr) return;
++
++	auto* manager = impl::InputMethodManager::instance();
++	if (manager != nullptr && manager->isActive()) return;
++
++	qCWarning(logInputMethod) << "The compositor withdrew zwp_input_method_manager_v2.";
++	this->setUnavailable(QStringLiteral("gone"));
++	this->releaseHandle();
++}
++
++bool InputMethod::canSend(const char* request) {
++	if (this->handle != nullptr && this->bAvailable && this->bActive) return true;
++
++	if (!this->warnedInactive) {
++		this->warnedInactive = true;
++		qCWarning(logInputMethod).nospace()
++		    << "Ignoring " << request << ": the input method is "
++		    << (this->bAvailable ? "not active (no text input has the focus)" : "not available") << '.';
++	}
++
++	return false;
++}
++
++void InputMethod::commitString(const QString& text) {
++	if (!this->canSend("commitString")) return;
++	this->handle->commitString(text);
++}
++
++void InputMethod::setPreeditString(const QString& text, int cursorBegin, int cursorEnd) {
++	if (!this->canSend("setPreeditString")) return;
++	this->handle->setPreeditString(text, cursorBegin, cursorEnd);
++}
++
++void InputMethod::deleteSurroundingText(quint32 beforeBytes, quint32 afterBytes) {
++	if (!this->canSend("deleteSurroundingText")) return;
++	this->handle->deleteSurroundingText(beforeBytes, afterBytes);
++}
++
++void InputMethod::commit() {
++	if (!this->canSend("commit")) return;
++	this->handle->commitState();
++}
++
++void InputMethod::commitText(const QString& text) {
++	if (!this->canSend("commitText")) return;
++	this->handle->commitString(text);
++	this->handle->commitState();
++}
++
++} // namespace qs::wayland::input_method
+diff -ruN a/src/wayland/input_method/input_method.hpp b/src/wayland/input_method/input_method.hpp
+--- /dev/null
++++ b/src/wayland/input_method/input_method.hpp
+@@ -0,0 +1,213 @@
++#pragma once
++
++#include <qobject.h>
++#include <qproperty.h>
++#include <qqmlintegration.h>
++#include <qstring.h>
++#include <qtclasshelpermacros.h>
++#include <qtmetamacros.h>
++#include <qtypes.h>
++
++namespace qs::wayland::input_method {
++
++namespace impl {
++class InputMethodHandle;
++}
++
++///! The compositor's input method, for an on-screen keyboard
++/// Makes the shell the seat's input method through the [input-method-unstable-v2] protocol: when a
++/// text field of an application that speaks [text-input-unstable-v3] gets the keyboard focus, the
++/// compositor activates the input method and tells it what kind of text the field takes; the input
++/// method then commits text into that field.
++///
++/// A seat has at most one input method. If another one already runs (an input method framework such
++/// as fcitx5, or another shell), the compositor refuses this one: @@available turns false and
++/// @@unavailableReason is `"taken"`. Setting @@enabled to false gives the seat back, so that
++/// another input method may take it; setting it to true asks again, also after the compositor
++/// refused it.
++///
++/// > [!WARNING] QtQuick has a type of the same name (Qt's own input method, `Qt.inputMethod`), and
++/// > a name QtQuick provides wins over one Quickshell.Wayland brings in. Import this module with a
++/// > qualifier to reach this type: `import Quickshell.Wayland as Wayland`, then
++/// > `Wayland.InputMethod`.
++///
++/// ```qml
++/// import Quickshell.Wayland as Wayland
++///
++/// Connections {
++///   target: Wayland.InputMethod
++///   function onActivated() {
++///     console.log("a text field wants input", Wayland.InputMethod.contentPurpose)
++///   }
++/// }
++///
++/// // type into the focused field
++/// Wayland.InputMethod.commitText("hello")
++/// ```
++///
++/// > [!NOTE] The input method requires the compositor support the [input-method-unstable-v2]
++/// > protocol.
++///
++/// [input-method-unstable-v2]: https://wayland.app/protocols/input-method-unstable-v2
++/// [text-input-unstable-v3]: https://wayland.app/protocols/text-input-unstable-v3
++class InputMethod: public QObject {
++	Q_OBJECT;
++	QML_ELEMENT;
++	QML_SINGLETON;
++	// clang-format off
++	/// If this object asks to be the seat's input method. Defaults to true. False gives the seat back
++	/// (the compositor deactivates it and another input method may take it); true asks the compositor
++	/// again.
++	Q_PROPERTY(bool enabled READ isEnabled WRITE setEnabled NOTIFY enabledChanged);
++	/// If the compositor accepted this input method on the default seat.
++	Q_PROPERTY(bool available READ default NOTIFY availableChanged BINDABLE bindableAvailable);
++	/// Why the input method is not available: `""` while it is, `"protocol"` when the compositor (or
++	/// the platform) has no input method manager, `"seat"` when there is no seat, `"taken"` when the
++	/// compositor refused it because another input method runs, `"gone"` when the compositor withdrew
++	/// the protocol, `"disabled"` while @@enabled is false.
++	Q_PROPERTY(QString unavailableReason READ default NOTIFY unavailableReasonChanged BINDABLE bindableUnavailableReason);
++	/// If a text input is active, so the input method may commit text into it.
++	Q_PROPERTY(bool active READ default NOTIFY activeChanged BINDABLE bindableActive);
++	/// The content hint of the active text input: a combination of @@ContentHint flags.
++	Q_PROPERTY(int contentHint READ default NOTIFY contentHintChanged BINDABLE bindableContentHint);
++	/// The content purpose of the active text input, one of @@ContentPurpose.
++	Q_PROPERTY(int contentPurpose READ default NOTIFY contentPurposeChanged BINDABLE bindableContentPurpose);
++	/// The text around the cursor of the active text input, empty when it sends none.
++	Q_PROPERTY(QString surroundingText READ default NOTIFY surroundingTextChanged BINDABLE bindableSurroundingText);
++	/// The cursor's byte offset into the UTF-8 form of @@surroundingText, -1 when unknown.
++	Q_PROPERTY(int cursor READ default NOTIFY cursorChanged BINDABLE bindableCursor);
++	/// The selection anchor's byte offset into the UTF-8 form of @@surroundingText, -1 when unknown.
++	/// Equal to @@cursor when nothing is selected.
++	Q_PROPERTY(int anchor READ default NOTIFY anchorChanged BINDABLE bindableAnchor);
++	/// Why the surrounding text changed: 0 when the input method changed it, 1 for any other cause.
++	Q_PROPERTY(int textChangeCause READ default NOTIFY textChangeCauseChanged BINDABLE bindableTextChangeCause);
++	/// The number of done events received, the serial @@commit() sends.
++	Q_PROPERTY(quint32 serial READ default NOTIFY serialChanged BINDABLE bindableSerial);
++	// clang-format on
++
++public:
++	/// Content hint flags, as text-input-unstable-v3 defines them.
++	enum ContentHint : quint32 {
++		HintNone = 0x0,
++		HintCompletion = 0x1,
++		HintSpellcheck = 0x2,
++		HintAutoCapitalization = 0x4,
++		HintLowercase = 0x8,
++		HintUppercase = 0x10,
++		HintTitlecase = 0x20,
++		HintHiddenText = 0x40,
++		HintSensitiveData = 0x80,
++		HintLatin = 0x100,
++		HintMultiline = 0x200,
++	};
++	Q_ENUM(ContentHint);
++
++	/// Content purposes, as text-input-unstable-v3 defines them.
++	enum ContentPurpose : quint32 {
++		PurposeNormal = 0,
++		PurposeAlpha = 1,
++		PurposeDigits = 2,
++		PurposeNumber = 3,
++		PurposePhone = 4,
++		PurposeUrl = 5,
++		PurposeEmail = 6,
++		PurposeName = 7,
++		PurposePassword = 8,
++		PurposePin = 9,
++		PurposeDate = 10,
++		PurposeTime = 11,
++		PurposeDatetime = 12,
++		PurposeTerminal = 13,
++	};
++	Q_ENUM(ContentPurpose);
++
++	explicit InputMethod(QObject* parent = nullptr);
++	~InputMethod() override;
++	Q_DISABLE_COPY_MOVE(InputMethod);
++
++	/// Queues text to be inserted at the cursor of the active text input, replacing the selection and
++	/// any preedit text. Takes effect on the next @@commit().
++	Q_INVOKABLE void commitString(const QString& text);
++	/// Queues preedit text shown at the cursor; cursorBegin and cursorEnd are byte offsets into its
++	/// UTF-8 form, both -1 to hide the cursor. Takes effect on the next @@commit().
++	Q_INVOKABLE void setPreeditString(const QString& text, int cursorBegin, int cursorEnd);
++	/// Queues the deletion of beforeBytes bytes before and afterBytes bytes after the cursor (or the
++	/// selection) of the UTF-8 surrounding text. Takes effect on the next @@commit().
++	Q_INVOKABLE void deleteSurroundingText(quint32 beforeBytes, quint32 afterBytes);
++	/// Applies the queued requests to the active text input.
++	Q_INVOKABLE void commit();
++	/// Commits text at once: @@commitString() then @@commit().
++	Q_INVOKABLE void commitText(const QString& text);
++
++	[[nodiscard]] bool isEnabled() const { return this->mEnabled; }
++	void setEnabled(bool enabled);
++
++	[[nodiscard]] QBindable<bool> bindableAvailable() const { return &this->bAvailable; }
++	[[nodiscard]] QBindable<QString> bindableUnavailableReason() const {
++		return &this->bUnavailableReason;
++	}
++	[[nodiscard]] QBindable<bool> bindableActive() const { return &this->bActive; }
++	[[nodiscard]] QBindable<int> bindableContentHint() const { return &this->bContentHint; }
++	[[nodiscard]] QBindable<int> bindableContentPurpose() const { return &this->bContentPurpose; }
++	[[nodiscard]] QBindable<QString> bindableSurroundingText() const {
++		return &this->bSurroundingText;
++	}
++	[[nodiscard]] QBindable<int> bindableCursor() const { return &this->bCursor; }
++	[[nodiscard]] QBindable<int> bindableAnchor() const { return &this->bAnchor; }
++	[[nodiscard]] QBindable<int> bindableTextChangeCause() const { return &this->bTextChangeCause; }
++	[[nodiscard]] QBindable<quint32> bindableSerial() const { return &this->bSerial; }
++
++signals:
++	void enabledChanged();
++	void availableChanged();
++	void unavailableReasonChanged();
++	void activeChanged();
++	void contentHintChanged();
++	void contentPurposeChanged();
++	void surroundingTextChanged();
++	void cursorChanged();
++	void anchorChanged();
++	void textChangeCauseChanged();
++	void serialChanged();
++	/// A text input became active, or the active one was activated again (the compositor resets a
++	/// text input that is enabled anew, as toolkits do when the user taps into the focused field).
++	/// Emitted after the done event that applies it, before done().
++	void activated();
++	/// The active text input went away (emitted after the done event that applies it, before done()).
++	void deactivated();
++	/// The compositor applied a new state (every done event).
++	void done();
++	/// The compositor refused this input method because another one runs on the seat.
++	void unavailable();
++
++private slots:
++	void onDone();
++	void onUnavailable();
++	void onManagerActiveChanged();
++
++private:
++	void bind();
++	void setUnavailable(const QString& reason);
++	void releaseHandle();
++	[[nodiscard]] bool canSend(const char* request);
++
++	impl::InputMethodHandle* handle = nullptr;
++	quint64 seenActivations = 0;
++	bool mEnabled = true;
++	bool warnedInactive = false;
++
++	// clang-format off
++	Q_OBJECT_BINDABLE_PROPERTY(InputMethod, bool, bAvailable, &InputMethod::availableChanged);
++	Q_OBJECT_BINDABLE_PROPERTY(InputMethod, QString, bUnavailableReason, &InputMethod::unavailableReasonChanged);
++	Q_OBJECT_BINDABLE_PROPERTY(InputMethod, bool, bActive, &InputMethod::activeChanged);
++	Q_OBJECT_BINDABLE_PROPERTY(InputMethod, int, bContentHint, &InputMethod::contentHintChanged);
++	Q_OBJECT_BINDABLE_PROPERTY(InputMethod, int, bContentPurpose, &InputMethod::contentPurposeChanged);
++	Q_OBJECT_BINDABLE_PROPERTY(InputMethod, QString, bSurroundingText, &InputMethod::surroundingTextChanged);
++	Q_OBJECT_BINDABLE_PROPERTY_WITH_ARGS(InputMethod, int, bCursor, -1, &InputMethod::cursorChanged);
++	Q_OBJECT_BINDABLE_PROPERTY_WITH_ARGS(InputMethod, int, bAnchor, -1, &InputMethod::anchorChanged);
++	Q_OBJECT_BINDABLE_PROPERTY(InputMethod, int, bTextChangeCause, &InputMethod::textChangeCauseChanged);
++	Q_OBJECT_BINDABLE_PROPERTY(InputMethod, quint32, bSerial, &InputMethod::serialChanged);
++	// clang-format on
++};
++
++} // namespace qs::wayland::input_method
+diff -ruN a/src/wayland/input_method/keymap.cpp b/src/wayland/input_method/keymap.cpp
+--- /dev/null
++++ b/src/wayland/input_method/keymap.cpp
+@@ -0,0 +1,203 @@
++#include "keymap.hpp"
++#include <array>
++
++#include <qbytearray.h>
++#include <qlist.h>
++#include <qrandom.h>
++#include <qstring.h>
++#include <qstringlist.h>
++#include <qtypes.h>
++
++namespace qs::wayland::input_method::impl {
++
++namespace {
++
++// The named keys, as xkb keysym names, on keycodes MIN_KEYCODE and up in this order.
++constexpr std::array NAMED_KEYS = {
++    "Return",
++    "KP_Enter",
++    "BackSpace",
++    "Delete",
++    "Tab",
++    "ISO_Left_Tab",
++    "Escape",
++    "space",
++    "Left",
++    "Right",
++    "Up",
++    "Down",
++    "Home",
++    "End",
++    "Page_Up",
++    "Page_Down",
++    "Insert",
++};
++
++// A Num_Lock key after the named keys, never pressed. Xwayland compiles the keymap the compositor
++// forwards with xkbcomp and refuses it when the result lacks the virtual modifier or the
++// compatibility section, keeping its default keymap, so X11 clients would read our keycodes as the
++// keys of a US keyboard. The key gives the keymap a modifier mapping and an interpretation that
++// libxkbcommon keeps when it passes the keymap on (it drops interpretations no key uses).
++constexpr quint32 NUM_LOCK_KEYCODE = Keymap::MIN_KEYCODE + NAMED_KEYS.size();
++
++constexpr quint32 FIRST_CODE_POINT_KEYCODE = NUM_LOCK_KEYCODE + 1;
++
++// Characters typed with a named key rather than a keysym of their own.
++QString namedKeyFor(char32_t codePoint) {
++	switch (codePoint) {
++	case U'\n':
++	case U'\r': return QStringLiteral("Return");
++	case U'\t': return QStringLiteral("Tab");
++	case U' ': return QStringLiteral("space");
++	default: return QString();
++	}
++}
++
++} // namespace
++
++Keymap::Keymap() {
++	for (const auto* name: NAMED_KEYS) {
++		this->symbols.append(QString::fromLatin1(name));
++	}
++
++	this->symbols.append(QStringLiteral("Num_Lock"));
++	this->symbols.resize(MAX_KEYCODE - MIN_KEYCODE + 1);
++
++	this->resetCodePoints();
++	this->dirty = true;
++}
++
++QStringList Keymap::keyNames() {
++	QStringList names;
++	for (const auto* name: NAMED_KEYS) {
++		names.append(QString::fromLatin1(name));
++	}
++	return names;
++}
++
++QString Keymap::keysymName(char32_t codePoint) {
++	auto named = namedKeyFor(codePoint);
++	if (!named.isEmpty()) return named;
++
++	// C0 and C1 controls, DEL, surrogates and anything beyond Unicode have no keysym.
++	if (codePoint < 0x20 || (codePoint >= 0x7f && codePoint < 0xa0)) return QString();
++	if ((codePoint >= 0xd800 && codePoint <= 0xdfff) || codePoint > 0x10ffff) return QString();
++
++	// "U" followed by the code point in hex: libxkbcommon and Xlib both resolve it, to the legacy
++	// keysym for Latin-1 (U0061 is "a") and to 0x01000000 + code point otherwise (U0105, ą).
++	return QLatin1Char('U')
++	     + QString::number(static_cast<uint>(codePoint), 16)
++	           .toUpper()
++	           .rightJustified(4, QLatin1Char('0'));
++}
++
++quint32 Keymap::namedKeycode(const QString& name) const {
++	for (qsizetype i = 0; i < static_cast<qsizetype>(NAMED_KEYS.size()); i++) {
++		if (name == QLatin1String(NAMED_KEYS.at(i))) return MIN_KEYCODE + static_cast<quint32>(i);
++	}
++
++	return 0;
++}
++
++quint32 Keymap::keycodeOf(char32_t codePoint) const {
++	auto named = namedKeyFor(codePoint);
++	if (!named.isEmpty()) return this->namedKeycode(named);
++	return this->codePoints.value(codePoint, 0);
++}
++
++bool Keymap::canMap(char32_t codePoint) const {
++	if (!namedKeyFor(codePoint).isEmpty()) return true;
++	if (this->codePoints.contains(codePoint)) return true;
++	return !this->freeKeycodes.isEmpty();
++}
++
++quint32 Keymap::codePointKeycode(char32_t codePoint) {
++	auto named = namedKeyFor(codePoint);
++	if (!named.isEmpty()) return this->namedKeycode(named);
++
++	auto it = this->codePoints.constFind(codePoint);
++	if (it != this->codePoints.constEnd()) return it.value();
++
++	auto symbol = keysymName(codePoint);
++	if (symbol.isEmpty() || this->freeKeycodes.isEmpty()) return 0;
++
++	// A random free keycode rather than the next one: keycodes in order of first use would spell out
++	// the distinct characters of what was typed, a password's included, to any client reading the
++	// keymap while it is current.
++	auto index = static_cast<qsizetype>(
++	    QRandomGenerator::system()->bounded(static_cast<quint32>(this->freeKeycodes.size()))
++	);
++	auto keycode = this->freeKeycodes.at(index);
++	this->freeKeycodes.swapItemsAt(index, this->freeKeycodes.size() - 1);
++	this->freeKeycodes.removeLast();
++
++	this->codePoints.insert(codePoint, keycode);
++	this->symbols[keycode - MIN_KEYCODE] = symbol;
++	this->dirty = true;
++	return keycode;
++}
++
++void Keymap::resetCodePoints() {
++	if (!this->codePoints.isEmpty()) {
++		for (auto keycode: this->codePoints) {
++			this->symbols[keycode - MIN_KEYCODE].clear();
++		}
++		this->codePoints.clear();
++		this->dirty = true;
++	}
++
++	this->freeKeycodes.clear();
++	for (auto keycode = FIRST_CODE_POINT_KEYCODE; keycode <= MAX_KEYCODE; keycode++) {
++		this->freeKeycodes.append(keycode);
++	}
++}
++
++QByteArray Keymap::text() {
++	// Every key has one level of the one type defined here, so the keymap needs nothing from the
++	// system's xkeyboard-config data and compiles the same in libxkbcommon (the compositor) and in
++	// Xwayland.
++	auto numLock = QByteArray::number(NUM_LOCK_KEYCODE);
++
++	QByteArray out;
++	out += "xkb_keymap {\n";
++	out += "xkb_keycodes \"(unnamed)\" {\n";
++	out += "minimum = " + QByteArray::number(MIN_KEYCODE) + ";\n";
++	out += "maximum = " + QByteArray::number(MAX_KEYCODE) + ";\n";
++	for (auto keycode = MIN_KEYCODE; keycode <= MAX_KEYCODE; keycode++) {
++		auto number = QByteArray::number(keycode);
++		out += "<K" + number + "> = " + number + ";\n";
++	}
++	// X11 clients ask for the indicator maps (xkbcommon-x11 does, as Qt and Chromium use it):
++	// Xwayland fails that request for a keymap without indicators, and stops answering clients
++	// afterwards.
++	out += "indicator 1 = \"Caps Lock\";\n";
++	out += "indicator 2 = \"Num Lock\";\n";
++	out += "indicator 3 = \"Scroll Lock\";\n";
++	out += "};\n";
++	out += "xkb_types \"(unnamed)\" {\n";
++	out += "virtual_modifiers NumLock;\n";
++	out += "type \"ONE_LEVEL\" { modifiers = none; level_name[Level1] = \"Any\"; };\n";
++	out += "};\n";
++	out += "xkb_compatibility \"(unnamed)\" {\n";
++	out += "interpret Num_Lock { virtualModifier = NumLock; action = LockMods(modifiers = NumLock); "
++	       "};\n";
++	out += "indicator \"Caps Lock\" { modifiers = Lock; };\n";
++	out += "indicator \"Num Lock\" { modifiers = NumLock; };\n";
++	out += "indicator \"Scroll Lock\" { modifiers = Mod3; };\n";
++	out += "};\n";
++	out += "xkb_symbols \"(unnamed)\" {\n";
++	for (qsizetype i = 0; i < this->symbols.size(); i++) {
++		if (this->symbols.at(i).isEmpty()) continue;
++		auto number = QByteArray::number(MIN_KEYCODE + static_cast<quint32>(i));
++		out += "key <K" + number + "> { type = \"ONE_LEVEL\", [ " + this->symbols.at(i).toLatin1()
++		     + " ] };\n";
++	}
++	out += "modifier_map Mod2 { <K" + numLock + "> };\n";
++	out += "};\n";
++	out += "};\n";
++
++	this->dirty = false;
++	return out;
++}
++
++} // namespace qs::wayland::input_method::impl
+diff -ruN a/src/wayland/input_method/keymap.hpp b/src/wayland/input_method/keymap.hpp
+--- /dev/null
++++ b/src/wayland/input_method/keymap.hpp
+@@ -0,0 +1,62 @@
++#pragma once
++
++#include <qbytearray.h>
++#include <qhash.h>
++#include <qlist.h>
++#include <qstring.h>
++#include <qstringlist.h>
++#include <qtypes.h>
++
++namespace qs::wayland::input_method::impl {
++
++/// The keymap of a virtual keyboard, built as wtype builds its own: every key it types is one
++/// keycode with one keysym and one level, so any text can be typed without modifiers. The named
++/// keys keep fixed keycodes from 8 on, then an unused Num_Lock key Xwayland needs (keymap.cpp); the
++/// code points of the text take the remaining keycodes (230), each a free one picked at random, so
++/// the keymap, which the compositor hands to every client, does not tell the order the characters
++/// were typed in. The table starts over when it is full, and VirtualKeyboard empties it once the
++/// keys are typed.
++class Keymap {
++public:
++	static constexpr quint32 MIN_KEYCODE = 8;
++	static constexpr quint32 MAX_KEYCODE = 255;
++
++	Keymap();
++
++	/// The keycode of a named key (an xkb keysym name from keyNames()), 0 when it is not one.
++	[[nodiscard]] quint32 namedKeycode(const QString& name) const;
++	/// The keycode of a code point, adding it to the table when needed; 0 when the table is full or
++	/// the code point cannot be typed (control characters other than newline and tab).
++	quint32 codePointKeycode(char32_t codePoint);
++	/// The keycode of a code point already in the table (or of its named key), 0 when it is not
++	/// there.
++	[[nodiscard]] quint32 keycodeOf(char32_t codePoint) const;
++	/// If the code point maps to a named key (newline, tab) or is already in the table, or the table
++	/// has room for it.
++	[[nodiscard]] bool canMap(char32_t codePoint) const;
++	/// Forgets the code points (keeping the named keys): for a text that needs more keycodes than
++	/// are left, and so that the characters typed do not stay in the keymap.
++	void resetCodePoints();
++	/// Whether the table holds code points.
++	[[nodiscard]] bool hasCodePoints() const { return !this->codePoints.isEmpty(); }
++
++	/// Whether the table changed since the last text().
++	[[nodiscard]] bool isDirty() const { return this->dirty; }
++	/// Marks the table as changed, so it is uploaded again (after an upload failed).
++	void invalidate() { this->dirty = true; }
++	/// The keymap in XKB_KEYMAP_FORMAT_TEXT_V1, without its terminating NUL.
++	QByteArray text();
++
++	[[nodiscard]] static QStringList keyNames();
++	/// The keysym name of a code point, or an empty string for control characters other than newline
++	/// and tab.
++	[[nodiscard]] static QString keysymName(char32_t codePoint);
++
++private:
++	QHash<char32_t, quint32> codePoints;
++	QList<QString> symbols;      // index: keycode - MIN_KEYCODE; empty for an unused keycode
++	QList<quint32> freeKeycodes; // the keycodes code points may still take, in no order
++	bool dirty = true;
++};
++
++} // namespace qs::wayland::input_method::impl
+diff -ruN a/src/wayland/input_method/proto.cpp b/src/wayland/input_method/proto.cpp
+--- /dev/null
++++ b/src/wayland/input_method/proto.cpp
+@@ -0,0 +1,186 @@
++#include "proto.hpp"
++
++#include <private/qwaylanddisplay_p.h>
++#include <private/qwaylandinputdevice_p.h>
++#include <private/qwaylandintegration_p.h>
++#include <qguiapplication.h>
++#include <qlogging.h>
++#include <qloggingcategory.h>
++#include <qobject.h>
++#include <qstring.h>
++#include <qtypes.h>
++#include <qwaylandclientextension.h>
++
++#include "../../core/logcat.hpp"
++
++namespace qs::wayland::input_method {
++QS_LOGGING_CATEGORY(logInputMethod, "quickshell.wayland.input_method", QtWarningMsg);
++QS_LOGGING_CATEGORY(logVirtualKeyboard, "quickshell.wayland.virtual_keyboard", QtWarningMsg);
++} // namespace qs::wayland::input_method
++
++namespace qs::wayland::input_method::impl {
++
++bool isWaylandPlatform() { return QGuiApplication::platformName() == QStringLiteral("wayland"); }
++
++::wl_seat* defaultSeat() {
++	if (!isWaylandPlatform()) return nullptr;
++
++	auto* integration = QtWaylandClient::QWaylandIntegration::instance();
++	if (integration == nullptr) return nullptr;
++
++	auto* inputDevice = integration->display()->defaultInputDevice();
++	return inputDevice != nullptr ? inputDevice->object() : nullptr;
++}
++
++InputMethodManager::InputMethodManager(): QWaylandClientExtensionTemplate(1) { this->initialize(); }
++
++InputMethodManager* InputMethodManager::instance() {
++	static auto* instance = new InputMethodManager(); // NOLINT
++	return instance->isInitialized() ? instance : nullptr;
++}
++
++InputMethodHandle* InputMethodManager::acquire(::wl_seat* seat) {
++	if (this->current == nullptr) {
++		this->current = new InputMethodHandle(this->get_input_method(seat));
++		this->references.insert(this->current, 0);
++		auto* handle = this->current;
++
++		QObject::connect(handle, &InputMethodHandle::unavailable, handle, [this, handle]() {
++			this->onHandleUnavailable(handle);
++		});
++
++		qCDebug(logInputMethod) << "Created input method" << handle;
++	}
++
++	this->references[this->current]++;
++	return this->current;
++}
++
++void InputMethodManager::release(InputMethodHandle* handle) {
++	auto it = this->references.find(handle);
++	if (it == this->references.end()) return;
++
++	if (--it.value() > 0) return;
++
++	this->references.erase(it);
++	if (this->current == handle) this->current = nullptr;
++	delete handle;
++}
++
++void InputMethodManager::onHandleUnavailable(InputMethodHandle* handle) {
++	// The refused object is inert: a later QML object asks for a new one (another input method may
++	// have quit).
++	if (this->current == handle) this->current = nullptr;
++}
++
++InputMethodHandle::InputMethodHandle(::zwp_input_method_v2* inputMethod)
++    : QtWayland::zwp_input_method_v2(inputMethod) {}
++
++InputMethodHandle::~InputMethodHandle() {
++	qCDebug(logInputMethod) << "Destroyed input method" << this;
++	if (this->isInitialized()) this->destroy();
++}
++
++void InputMethodHandle::zwp_input_method_v2_activate() {
++	// Activation resets all state of the previous text input; content type and surrounding text
++	// follow before done.
++	this->mPending = InputMethodState();
++	this->mPending.active = true;
++	this->mActivations++;
++}
++
++void InputMethodHandle::zwp_input_method_v2_deactivate() {
++	this->mPending = InputMethodState();
++	this->mPending.active = false;
++}
++
++void InputMethodHandle::zwp_input_method_v2_surrounding_text(
++    const QString& text,
++    quint32 cursor,
++    quint32 anchor
++) {
++	this->mPending.surroundingText = text;
++	this->mPending.cursor = static_cast<qint32>(cursor);
++	this->mPending.anchor = static_cast<qint32>(anchor);
++}
++
++void InputMethodHandle::zwp_input_method_v2_text_change_cause(quint32 cause) {
++	this->mPending.textChangeCause = cause;
++}
++
++void InputMethodHandle::zwp_input_method_v2_content_type(quint32 hint, quint32 purpose) {
++	this->mPending.contentHint = hint;
++	this->mPending.contentPurpose = purpose;
++}
++
++void InputMethodHandle::zwp_input_method_v2_done() {
++	// The input method resets its state when it is deactivated, whatever the compositor sends along.
++	if (!this->mPending.active) this->mPending = InputMethodState();
++
++	this->mCurrent = this->mPending;
++	this->mSerial++;
++
++	// Surrounding text and change cause are set to their initial values after each done; the rest
++	// stays valid until changed.
++	this->mPending.surroundingText.clear();
++	this->mPending.cursor = -1;
++	this->mPending.anchor = -1;
++	this->mPending.textChangeCause = 0;
++
++	qCDebug(logInputMethod) << "Input method done" << this->mSerial << "active"
++	                        << this->mCurrent.active << "purpose" << this->mCurrent.contentPurpose
++	                        << "hint" << this->mCurrent.contentHint;
++
++	emit this->done();
++}
++
++void InputMethodHandle::zwp_input_method_v2_unavailable() {
++	qCWarning(
++	    logInputMethod
++	) << "The compositor refused the input method: another one is running on this seat.";
++	this->mUnavailable = true;
++	this->mCurrent = InputMethodState();
++	this->mPending = InputMethodState();
++	// The object is inert from now on; destroying it is all that is left to do.
++	if (this->isInitialized()) this->destroy();
++	emit this->unavailable();
++}
++
++void InputMethodHandle::commitString(const QString& text) {
++	if (this->isInitialized()) this->commit_string(text);
++}
++
++void InputMethodHandle::setPreeditString(
++    const QString& text,
++    qint32 cursorBegin,
++    qint32 cursorEnd
++) {
++	if (this->isInitialized()) this->set_preedit_string(text, cursorBegin, cursorEnd);
++}
++
++void InputMethodHandle::deleteSurroundingText(quint32 beforeBytes, quint32 afterBytes) {
++	if (this->isInitialized()) this->delete_surrounding_text(beforeBytes, afterBytes);
++}
++
++void InputMethodHandle::commitState() {
++	if (this->isInitialized()) this->commit(this->mSerial);
++}
++
++VirtualKeyboardManager::VirtualKeyboardManager(): QWaylandClientExtensionTemplate(1) {
++	this->initialize();
++}
++
++VirtualKeyboardManager* VirtualKeyboardManager::instance() {
++	static auto* instance = new VirtualKeyboardManager(); // NOLINT
++	return instance->isInitialized() ? instance : nullptr;
++}
++
++VirtualKeyboardHandle* VirtualKeyboardManager::createVirtualKeyboard(::wl_seat* seat) {
++	return new VirtualKeyboardHandle(this->create_virtual_keyboard(seat));
++}
++
++VirtualKeyboardHandle::~VirtualKeyboardHandle() {
++	if (this->isInitialized()) this->destroy();
++}
++
++} // namespace qs::wayland::input_method::impl
+diff -ruN a/src/wayland/input_method/proto.hpp b/src/wayland/input_method/proto.hpp
+--- /dev/null
++++ b/src/wayland/input_method/proto.hpp
+@@ -0,0 +1,134 @@
++#pragma once
++
++#include <qhash.h>
++#include <qobject.h>
++#include <qstring.h>
++#include <qtclasshelpermacros.h>
++#include <qtmetamacros.h>
++#include <qtypes.h>
++#include <qwayland-input-method-unstable-v2.h>
++#include <qwayland-virtual-keyboard-unstable-v1.h>
++#include <qwaylandclientextension.h>
++
++#include "../../core/logcat.hpp"
++#include "wayland-input-method-unstable-v2-client-protocol.h"
++#include "wayland-virtual-keyboard-unstable-v1-client-protocol.h"
++
++struct wl_seat;
++
++namespace qs::wayland::input_method {
++QS_DECLARE_LOGGING_CATEGORY(logInputMethod);
++QS_DECLARE_LOGGING_CATEGORY(logVirtualKeyboard);
++} // namespace qs::wayland::input_method
++
++namespace qs::wayland::input_method::impl {
++
++/// If the application runs on Wayland; nothing here may touch QtWaylandClient otherwise.
++bool isWaylandPlatform();
++/// The default seat of the Qt Wayland display, null when there is none.
++::wl_seat* defaultSeat();
++
++class InputMethodHandle;
++class VirtualKeyboardHandle;
++
++/// The state a text input sends to the input method, applied on each done event.
++struct InputMethodState {
++	bool active = false;
++	quint32 contentHint = 0;
++	quint32 contentPurpose = 0;
++	QString surroundingText;
++	qint32 cursor = -1;
++	qint32 anchor = -1;
++	quint32 textChangeCause = 0;
++};
++
++class InputMethodManager
++    : public QWaylandClientExtensionTemplate<InputMethodManager>
++    , public QtWayland::zwp_input_method_manager_v2 {
++public:
++	explicit InputMethodManager();
++
++	// A seat has at most one input method. Every QML object of the process (one per engine: a reload
++	// creates the new engine before it destroys the old one) shares the same handle, so a reload does
++	// not ask the compositor for a second input method, which it would refuse.
++	InputMethodHandle* acquire(::wl_seat* seat);
++	void release(InputMethodHandle* handle);
++
++	static InputMethodManager* instance();
++
++private:
++	void onHandleUnavailable(InputMethodHandle* handle);
++
++	InputMethodHandle* current = nullptr;
++	QHash<InputMethodHandle*, qsizetype> references;
++};
++
++class InputMethodHandle
++    : public QObject
++    , public QtWayland::zwp_input_method_v2 {
++	Q_OBJECT;
++
++public:
++	explicit InputMethodHandle(::zwp_input_method_v2* inputMethod);
++	~InputMethodHandle() override;
++	Q_DISABLE_COPY_MOVE(InputMethodHandle);
++
++	[[nodiscard]] const InputMethodState& state() const { return this->mCurrent; }
++	[[nodiscard]] quint32 serial() const { return this->mSerial; }
++	[[nodiscard]] bool isUnavailable() const { return this->mUnavailable; }
++	/// The number of activate events received: a text input activated again while active (the
++	/// compositor resets it when the client enables it anew, as toolkits do when the user taps into
++	/// the focused field) counts too.
++	[[nodiscard]] quint64 activations() const { return this->mActivations; }
++
++	void commitString(const QString& text);
++	void setPreeditString(const QString& text, qint32 cursorBegin, qint32 cursorEnd);
++	void deleteSurroundingText(quint32 beforeBytes, quint32 afterBytes);
++	void commitState();
++
++signals:
++	void done();
++	void unavailable();
++
++protected:
++	void zwp_input_method_v2_activate() override;
++	void zwp_input_method_v2_deactivate() override;
++	void zwp_input_method_v2_surrounding_text(
++	    const QString& text,
++	    quint32 cursor,
++	    quint32 anchor
++	) override;
++	void zwp_input_method_v2_text_change_cause(quint32 cause) override;
++	void zwp_input_method_v2_content_type(quint32 hint, quint32 purpose) override;
++	void zwp_input_method_v2_done() override;
++	void zwp_input_method_v2_unavailable() override;
++
++private:
++	InputMethodState mPending;
++	InputMethodState mCurrent;
++	quint32 mSerial = 0;
++	quint64 mActivations = 0;
++	bool mUnavailable = false;
++};
++
++class VirtualKeyboardManager
++    : public QWaylandClientExtensionTemplate<VirtualKeyboardManager>
++    , public QtWayland::zwp_virtual_keyboard_manager_v1 {
++public:
++	explicit VirtualKeyboardManager();
++
++	VirtualKeyboardHandle* createVirtualKeyboard(::wl_seat* seat);
++
++	static VirtualKeyboardManager* instance();
++};
++
++class VirtualKeyboardHandle: public QtWayland::zwp_virtual_keyboard_v1 {
++public:
++	explicit VirtualKeyboardHandle(::zwp_virtual_keyboard_v1* keyboard)
++	    : QtWayland::zwp_virtual_keyboard_v1(keyboard) {}
++
++	~VirtualKeyboardHandle() override;
++	Q_DISABLE_COPY_MOVE(VirtualKeyboardHandle);
++};
++
++} // namespace qs::wayland::input_method::impl
+diff -ruN a/src/wayland/input_method/virtual-keyboard-unstable-v1.xml b/src/wayland/input_method/virtual-keyboard-unstable-v1.xml
+--- /dev/null
++++ b/src/wayland/input_method/virtual-keyboard-unstable-v1.xml
+@@ -0,0 +1,113 @@
++<?xml version="1.0" encoding="UTF-8"?>
++<protocol name="virtual_keyboard_unstable_v1">
++  <copyright>
++    Copyright © 2008-2011  Kristian Høgsberg
++    Copyright © 2010-2013  Intel Corporation
++    Copyright © 2012-2013  Collabora, Ltd.
++    Copyright © 2018       Purism SPC
++
++    Permission is hereby granted, free of charge, to any person obtaining a
++    copy of this software and associated documentation files (the "Software"),
++    to deal in the Software without restriction, including without limitation
++    the rights to use, copy, modify, merge, publish, distribute, sublicense,
++    and/or sell copies of the Software, and to permit persons to whom the
++    Software is furnished to do so, subject to the following conditions:
++
++    The above copyright notice and this permission notice (including the next
++    paragraph) shall be included in all copies or substantial portions of the
++    Software.
++
++    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL
++    THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
++    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
++    DEALINGS IN THE SOFTWARE.
++  </copyright>
++
++  <interface name="zwp_virtual_keyboard_v1" version="1">
++    <description summary="virtual keyboard">
++      The virtual keyboard provides an application with requests which emulate
++      the behaviour of a physical keyboard.
++
++      This interface can be used by clients on its own to provide raw input
++      events, or it can accompany the input method protocol.
++    </description>
++
++    <request name="keymap">
++      <description summary="keyboard mapping">
++        Provide a file descriptor to the compositor which can be
++        memory-mapped to provide a keyboard mapping description.
++
++        Format carries a value from the keymap_format enumeration.
++      </description>
++      <arg name="format" type="uint" summary="keymap format"/>
++      <arg name="fd" type="fd" summary="keymap file descriptor"/>
++      <arg name="size" type="uint" summary="keymap size, in bytes"/>
++    </request>
++
++    <enum name="error">
++      <entry name="no_keymap" value="0" summary="No keymap was set"/>
++    </enum>
++
++    <request name="key">
++      <description summary="key event">
++        A key was pressed or released.
++        The time argument is a timestamp with millisecond granularity, with an
++        undefined base. All requests regarding a single object must share the
++        same clock.
++
++        Keymap must be set before issuing this request.
++
++        State carries a value from the key_state enumeration.
++      </description>
++      <arg name="time" type="uint" summary="timestamp with millisecond granularity"/>
++      <arg name="key" type="uint" summary="key that produced the event"/>
++      <arg name="state" type="uint" summary="physical state of the key"/>
++    </request>
++
++    <request name="modifiers">
++      <description summary="modifier and group state">
++        Notifies the compositor that the modifier and/or group state has
++        changed, and it should update state.
++
++        The client should use wl_keyboard.modifiers event to synchronize its
++        internal state with seat state.
++
++        Keymap must be set before issuing this request.
++      </description>
++      <arg name="mods_depressed" type="uint" summary="depressed modifiers"/>
++      <arg name="mods_latched" type="uint" summary="latched modifiers"/>
++      <arg name="mods_locked" type="uint" summary="locked modifiers"/>
++      <arg name="group" type="uint" summary="keyboard layout"/>
++    </request>
++
++    <request name="destroy" type="destructor" since="1">
++      <description summary="destroy the virtual keyboard keyboard object"/>
++    </request>
++  </interface>
++
++  <interface name="zwp_virtual_keyboard_manager_v1" version="1">
++    <description summary="virtual keyboard manager">
++      A virtual keyboard manager allows an application to provide keyboard
++      input events as if they came from a physical keyboard.
++    </description>
++
++    <enum name="error">
++      <entry name="unauthorized" value="0" summary="client not authorized to use the interface"/>
++    </enum>
++
++    <request name="create_virtual_keyboard">
++      <description summary="Create a new virtual keyboard">
++        Creates a new virtual keyboard associated to a seat.
++
++        If the compositor enables a keyboard to perform arbitrary actions, it
++        should present an error when an untrusted client requests a new
++        keyboard.
++      </description>
++      <arg name="seat" type="object" interface="wl_seat"/>
++      <arg name="id" type="new_id" interface="zwp_virtual_keyboard_v1"/>
++    </request>
++  </interface>
++</protocol>
+diff -ruN a/src/wayland/input_method/virtual_keyboard.cpp b/src/wayland/input_method/virtual_keyboard.cpp
+--- /dev/null
++++ b/src/wayland/input_method/virtual_keyboard.cpp
+@@ -0,0 +1,313 @@
++#include "virtual_keyboard.hpp"
++#include <cerrno>
++#include <cstdlib>
++#include <cstring>
++
++#include <fcntl.h>
++#include <private/qwaylanddisplay_p.h>
++#include <private/qwaylandintegration_p.h>
++#include <qbytearray.h>
++#include <qdatetime.h>
++#include <qdir.h>
++#include <qfile.h>
++#include <qlist.h>
++#include <qlogging.h>
++#include <qobject.h>
++#include <qset.h>
++#include <qstring.h>
++#include <qstringlist.h>
++#include <qtenvironmentvariables.h>
++#include <qtimer.h>
++#include <qtypes.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#include <wayland-client-core.h>
++#include <wayland-client-protocol.h>
++
++#include "keymap.hpp"
++#include "proto.hpp"
++
++namespace qs::wayland::input_method {
++
++namespace {
++
++// A file holding the keymap for the compositor to map: a memfd, or an unlinked file in the runtime
++// directory where memfd_create is missing. -1 on failure.
++int keymapFile(const QByteArray& keymap) {
++	int fd = memfd_create("qs-virtual-keyboard-keymap", MFD_CLOEXEC);
++
++	if (fd < 0) {
++		auto dir = qEnvironmentVariable("XDG_RUNTIME_DIR");
++		if (dir.isEmpty()) dir = QDir::tempPath();
++		auto pattern = QFile::encodeName(dir + QStringLiteral("/qs-keymap-XXXXXX"));
++		fd = mkostemp(pattern.data(), O_CLOEXEC);
++		if (fd < 0) return -1;
++		unlink(pattern.constData());
++	}
++
++	// The size handed to the compositor includes the terminating NUL.
++	const char* data = keymap.constData();
++	auto remaining = static_cast<size_t>(keymap.size()) + 1;
++	while (remaining > 0) {
++		auto written = write(fd, data, remaining);
++		if (written < 0) {
++			if (errno == EINTR) continue;
++			close(fd);
++			return -1;
++		}
++		data += written;
++		remaining -= static_cast<size_t>(written);
++	}
++
++	return fd;
++}
++
++// How long the remaining text waits after the keycode table filled up (VirtualKeyboard::drain),
++// and how long after the last key the typed characters leave the keymap (VirtualKeyboard::onIdle):
++// the time clients get to read the keys before the keymap changes under them.
++constexpr int TABLE_FULL_DELAY_MS = 200;
++
++quint32 timestamp() {
++	return static_cast<quint32>(QDateTime::currentMSecsSinceEpoch() & 0xffffffff);
++}
++
++} // namespace
++
++VirtualKeyboard::VirtualKeyboard(QObject* parent): QObject(parent) {
++	if (!impl::isWaylandPlatform() || impl::VirtualKeyboardManager::instance() == nullptr) {
++		if (impl::isWaylandPlatform()) {
++			qCWarning(logVirtualKeyboard)
++			    << "The compositor has no zwp_virtual_keyboard_manager_v1: no virtual keyboard.";
++		}
++
++		this->bUnavailableReason = QStringLiteral("protocol");
++		return;
++	}
++
++	if (impl::defaultSeat() == nullptr) {
++		qCWarning(logVirtualKeyboard) << "No seat: no virtual keyboard.";
++		this->bUnavailableReason = QStringLiteral("seat");
++		return;
++	}
++
++	this->bAvailable = true;
++
++	this->tableFullTimer.setSingleShot(true);
++	this->tableFullTimer.setInterval(TABLE_FULL_DELAY_MS);
++	QObject::connect(
++	    &this->tableFullTimer,
++	    &QTimer::timeout,
++	    this,
++	    &VirtualKeyboard::onTableFullDelay
++	);
++
++	this->idleTimer.setSingleShot(true);
++	this->idleTimer.setInterval(TABLE_FULL_DELAY_MS);
++	QObject::connect(&this->idleTimer, &QTimer::timeout, this, &VirtualKeyboard::onIdle);
++
++	// Created at once rather than on the first key: on a seat without a physical keyboard the
++	// compositor only then announces the keyboard capability, and clients bind their wl_keyboard
++	// after that, so the first key would reach none of them.
++	if (this->ensureKeyboard("create") && this->uploadKeymap()) this->flush();
++}
++
++VirtualKeyboard::~VirtualKeyboard() {
++	if (this->handle == nullptr) return;
++
++	delete this->handle;
++	this->handle = nullptr;
++	this->flush();
++}
++
++QStringList VirtualKeyboard::keyNames() { return impl::Keymap::keyNames(); }
++
++bool VirtualKeyboard::ensureKeyboard(const char* request) {
++	if (this->handle != nullptr) return true;
++
++	auto* manager = this->bAvailable ? impl::VirtualKeyboardManager::instance() : nullptr;
++	auto* seat = manager != nullptr ? impl::defaultSeat() : nullptr;
++
++	if (seat == nullptr) {
++		if (!this->warned) {
++			this->warned = true;
++			qCWarning(logVirtualKeyboard).nospace()
++			    << "Ignoring " << request << ": the virtual keyboard is not available.";
++		}
++		return false;
++	}
++
++	this->handle = manager->createVirtualKeyboard(seat);
++	qCDebug(logVirtualKeyboard) << "Created virtual keyboard";
++	return true;
++}
++
++bool VirtualKeyboard::uploadKeymap() {
++	auto text = this->keymap.text();
++	auto fd = keymapFile(text);
++	if (fd < 0) {
++		// A key sent before any keymap is a protocol error that would end the connection: send none.
++		qCWarning(logVirtualKeyboard) << "Could not write the keymap:" << strerror(errno);
++		this->keymap.invalidate();
++		return false;
++	}
++
++	this->handle->keymap(WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd, static_cast<quint32>(text.size()) + 1);
++	// libwayland duplicated the descriptor when it queued the request.
++	close(fd);
++	this->handle->modifiers(0, 0, 0, 0);
++	qCDebug(logVirtualKeyboard) << "Uploaded a keymap of" << text.size() << "bytes";
++	return true;
++}
++
++void VirtualKeyboard::sendKey(quint32 keycode, bool pressed) {
++	if (pressed) this->heldKeycodes.insert(keycode);
++	else this->heldKeycodes.remove(keycode);
++
++	this->handle->key(
++	    timestamp(),
++	    keycode - impl::Keymap::MIN_KEYCODE,
++	    pressed ? WL_KEYBOARD_KEY_STATE_PRESSED : WL_KEYBOARD_KEY_STATE_RELEASED
++	);
++}
++
++void VirtualKeyboard::flush() {
++	auto* integration = QtWaylandClient::QWaylandIntegration::instance();
++	if (integration != nullptr) wl_display_flush(integration->display()->wl_display());
++}
++
++bool VirtualKeyboard::type(const QString& text) {
++	QList<char32_t> codePoints;
++	for (auto codePoint: text.toUcs4()) {
++		if (impl::Keymap::keysymName(codePoint).isEmpty()) {
++			qCDebug(logVirtualKeyboard) << "Skipping control character" << Qt::hex << codePoint;
++			continue;
++		}
++		codePoints.append(codePoint);
++	}
++
++	if (codePoints.isEmpty() || !this->ensureKeyboard("type")) return false;
++
++	this->queue.append(
++	    PendingInput {.codePoints = codePoints, .keycode = 0, .press = false, .release = false}
++	);
++	this->drain();
++	return true;
++}
++
++bool VirtualKeyboard::sendNamedKey(
++    const QString& name,
++    bool press,
++    bool release,
++    const char* request
++) {
++	auto keycode = this->keymap.namedKeycode(name);
++	if (keycode == 0) {
++		qCWarning(logVirtualKeyboard) << "Ignoring" << request << "of unknown key" << name
++		                              << "- known keys:" << keyNames().join(QStringLiteral(", "));
++		return false;
++	}
++
++	if (!this->ensureKeyboard(request)) return false;
++
++	this->queue.append(
++	    PendingInput {.codePoints = {}, .keycode = keycode, .press = press, .release = release}
++	);
++	this->drain();
++	return true;
++}
++
++void VirtualKeyboard::drain() {
++	// Waiting for clients to read the keys typed with the previous table (see onTableFullDelay).
++	if (this->tableFullTimer.isActive()) return;
++
++	while (!this->queue.isEmpty()) {
++		auto& input = this->queue.first();
++
++		if (input.keycode != 0) {
++			if (this->keymap.isDirty() && !this->uploadKeymap()) break;
++			if (input.press) this->sendKey(input.keycode, true);
++			if (input.release) this->sendKey(input.keycode, false);
++			this->queue.removeFirst();
++			continue;
++		}
++
++		// Put as many of the code points into the table as fit, upload it if it changed, then type
++		// them.
++		for (auto codePoint: input.codePoints) {
++			if (!this->keymap.canMap(codePoint)) break;
++			this->keymap.codePointKeycode(codePoint);
++		}
++
++		if (this->keymap.isDirty() && !this->uploadKeymap()) break;
++
++		qsizetype typed = 0;
++		for (auto codePoint: input.codePoints) {
++			auto keycode = this->keymap.keycodeOf(codePoint);
++			if (keycode == 0) break;
++			this->sendKey(keycode, true);
++			this->sendKey(keycode, false);
++			typed++;
++		}
++
++		if (typed < input.codePoints.size()) {
++			// The table is full. The rest needs keycodes taken by characters just typed, and X11 clients
++			// translate keycodes with the keymap current when they read the event, not the one it was
++			// sent with: give them time to read these keys before the keymap changes under them.
++			input.codePoints.remove(0, typed);
++			this->tableFullTimer.start();
++			break;
++		}
++
++		this->queue.removeFirst();
++	}
++
++	// An upload failure drops what is left rather than typing it with a stale table.
++	if (!this->tableFullTimer.isActive() && !this->queue.isEmpty()) this->queue.clear();
++	this->flush();
++
++	// The keys just sent were typed with the characters in the keymap: take them out once clients
++	// have read the keys (onIdle).
++	if (this->queue.isEmpty() && this->keymap.hasCodePoints()) this->idleTimer.start();
++}
++
++void VirtualKeyboard::onTableFullDelay() {
++	this->keymap.resetCodePoints();
++	this->drain();
++}
++
++void VirtualKeyboard::onIdle() {
++	if (this->handle == nullptr || !this->queue.isEmpty() || this->tableFullTimer.isActive()) return;
++	if (!this->keymap.hasCodePoints()) return;
++
++	// A held key keeps the keymap it was pressed with until it is released (keyRelease drains and
++	// starts the timer again).
++	if (!this->heldKeycodes.isEmpty()) return;
++
++	this->keymap.resetCodePoints();
++	if (this->uploadKeymap()) {
++		qCDebug(logVirtualKeyboard) << "Took the typed characters out of the keymap";
++		this->flush();
++	}
++}
++
++void VirtualKeyboard::resetKeymap() {
++	// Keys sent within the last TABLE_FULL_DELAY_MS may not have been read yet: the timer resets the
++	// keymap when that time is up.
++	if (this->idleTimer.isActive() || this->tableFullTimer.isActive() || !this->queue.isEmpty())
++		return;
++	this->onIdle();
++}
++
++bool VirtualKeyboard::key(const QString& name) {
++	return this->sendNamedKey(name, true, true, "key");
++}
++
++bool VirtualKeyboard::keyPress(const QString& name) {
++	return this->sendNamedKey(name, true, false, "keyPress");
++}
++
++bool VirtualKeyboard::keyRelease(const QString& name) {
++	return this->sendNamedKey(name, false, true, "keyRelease");
++}
++
++} // namespace qs::wayland::input_method
+diff -ruN a/src/wayland/input_method/virtual_keyboard.hpp b/src/wayland/input_method/virtual_keyboard.hpp
+--- /dev/null
++++ b/src/wayland/input_method/virtual_keyboard.hpp
+@@ -0,0 +1,130 @@
++#pragma once
++
++#include <qlist.h>
++#include <qobject.h>
++#include <qproperty.h>
++#include <qqmlintegration.h>
++#include <qset.h>
++#include <qstring.h>
++#include <qstringlist.h>
++#include <qtclasshelpermacros.h>
++#include <qtimer.h>
++#include <qtmetamacros.h>
++#include <qtypes.h>
++
++#include "keymap.hpp"
++
++namespace qs::wayland::input_method {
++
++namespace impl {
++class VirtualKeyboardHandle;
++}
++
++///! A virtual keyboard that types any text and presses named keys
++/// Types into whatever has the keyboard focus through the [virtual-keyboard-unstable-v1] protocol,
++/// as if the keys were pressed on a keyboard: this reaches every client, Xwayland's included, also
++/// those without a text input.
++///
++/// As wtype does, the virtual keyboard uploads a keymap of its own holding exactly the keys it
++/// types, so any character can be typed without modifiers, letters of any script included. The
++/// focused client sees that keymap while the virtual keyboard types and the physical keyboard's
++/// again once that one is used. The compositor hands the keymap to every client, so the typed
++/// characters do not stay in it: they take keycodes in random order, and 200 ms after the last key
++/// the keymap holds only the named keys again (see @@resetKeymap()).
++///
++/// ```qml
++/// VirtualKeyboard.type("zażółć gęślą jaźń\n")
++/// VirtualKeyboard.key("BackSpace")
++/// ```
++///
++/// > [!NOTE] The virtual keyboard requires the compositor support the
++/// > [virtual-keyboard-unstable-v1] protocol.
++///
++/// [virtual-keyboard-unstable-v1]: https://wayland.app/protocols/virtual-keyboard-unstable-v1
++class VirtualKeyboard: public QObject {
++	Q_OBJECT;
++	QML_ELEMENT;
++	QML_SINGLETON;
++	// clang-format off
++	/// If the compositor offers a virtual keyboard on the default seat.
++	Q_PROPERTY(bool available READ default NOTIFY availableChanged BINDABLE bindableAvailable);
++	/// Why the virtual keyboard is not available: `""` while it is, `"protocol"` when the compositor
++	/// (or the platform) has no virtual keyboard manager, `"seat"` when there is no seat.
++	Q_PROPERTY(QString unavailableReason READ default NOTIFY unavailableReasonChanged BINDABLE bindableUnavailableReason);
++	// clang-format on
++
++public:
++	explicit VirtualKeyboard(QObject* parent = nullptr);
++	~VirtualKeyboard() override;
++	Q_DISABLE_COPY_MOVE(VirtualKeyboard);
++
++	/// Types every character of text, each with one key press and release. Newlines press Return and
++	/// tabs Tab; other control characters are skipped. Returns false when there is nothing to type.
++	///
++	/// A text of more than 230 different characters is typed in parts: the keymap has room for 230 at
++	/// a time, and the part after a full keymap follows 200 ms later, once clients have read the keys
++	/// before it.
++	Q_INVOKABLE bool type(const QString& text);
++	/// Presses and releases one named key (see @@keyNames()). Returns false for an unknown name.
++	Q_INVOKABLE bool key(const QString& name);
++	/// Presses one named key and holds it; @@keyRelease() must follow.
++	Q_INVOKABLE bool keyPress(const QString& name);
++	/// Releases a named key pressed with @@keyPress().
++	Q_INVOKABLE bool keyRelease(const QString& name);
++	/// Takes the characters typed so far out of the keymap, leaving only the named keys.
++	///
++	/// The compositor hands the virtual keyboard's keymap to every client, so the characters typed
++	/// stay readable there as long as it is current. The virtual keyboard empties it by itself 200 ms
++	/// after the last key, once clients have read the keys; this does it at once when that time has
++	/// passed (and otherwise leaves it to that timer). Call it when the text field changes, after
++	/// typing into a password field, and when the on-screen keyboard hides.
++	Q_INVOKABLE void resetKeymap();
++	/// The named keys, as xkb keysym names: `Return`, `KP_Enter`, `BackSpace`, `Delete`, `Tab`,
++	/// `ISO_Left_Tab` (Shift+Tab), `Escape`, `space`, `Left`, `Right`, `Up`, `Down`, `Home`, `End`,
++	/// `Page_Up`, `Page_Down`, `Insert`.
++	[[nodiscard]] Q_INVOKABLE static QStringList keyNames();
++
++	[[nodiscard]] QBindable<bool> bindableAvailable() const { return &this->bAvailable; }
++	[[nodiscard]] QBindable<QString> bindableUnavailableReason() const {
++		return &this->bUnavailableReason;
++	}
++
++signals:
++	void availableChanged();
++	void unavailableReasonChanged();
++
++private slots:
++	void onTableFullDelay();
++	void onIdle();
++
++private:
++	// Text or a named key waiting to be typed, in order.
++	struct PendingInput {
++		QList<char32_t> codePoints;
++		quint32 keycode = 0;
++		bool press = false;
++		bool release = false;
++	};
++
++	void drain();
++	bool ensureKeyboard(const char* request);
++	bool uploadKeymap();
++	bool sendNamedKey(const QString& name, bool press, bool release, const char* request);
++	void sendKey(quint32 keycode, bool pressed);
++	void flush();
++
++	impl::VirtualKeyboardHandle* handle = nullptr;
++	impl::Keymap keymap;
++	QList<PendingInput> queue;
++	QTimer tableFullTimer;
++	QTimer idleTimer;
++	QSet<quint32> heldKeycodes;
++	bool warned = false;
++
++	// clang-format off
++	Q_OBJECT_BINDABLE_PROPERTY(VirtualKeyboard, bool, bAvailable, &VirtualKeyboard::availableChanged);
++	Q_OBJECT_BINDABLE_PROPERTY(VirtualKeyboard, QString, bUnavailableReason, &VirtualKeyboard::unavailableReasonChanged);
++	// clang-format on
++};
++
++} // namespace qs::wayland::input_method
+diff -ruN a/src/wayland/module.md b/src/wayland/module.md
+--- a/src/wayland/module.md
++++ b/src/wayland/module.md
+@@ -11,5 +11,7 @@
+ 	"idle_notify/monitor.hpp",
+ 	"shortcuts_inhibit/inhibitor.hpp",
+ 	"background_effect/qml.hpp",
++	"input_method/input_method.hpp",
++	"input_method/virtual_keyboard.hpp",
+ ]
+ -----

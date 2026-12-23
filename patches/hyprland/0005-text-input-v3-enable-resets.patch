@@ -1,0 +1,27 @@
+Treat a text input enabled again while it is enabled as a reset.
+
+text-input-v3 says that enable resets all state of the text input. A client
+sends it again on an enabled text input when the focus moves to another field
+of the same surface, or when it asks for the on-screen keyboard again: GTK
+does so on a tap into the focused field (activate_osk), as KWin and Mutter
+expect to show their keyboards again. Hyprland reset the input method only for
+a disable and an enable in one commit and took a lone enable as a state
+update, so the input method never learned of it, and an on-screen keyboard
+the user had hidden stayed hidden after a tap into the field.
+
+Now any enable on an enabled text input deactivates and activates the input
+method again with the text input's state, as a disable and an enable in one
+commit did.
+
+diff --git a/src/protocols/TextInputV3.cpp b/src/protocols/TextInputV3.cpp
+--- a/src/protocols/TextInputV3.cpp
++++ b/src/protocols/TextInputV3.cpp
+@@ -28,7 +28,7 @@
+             m_events.disable.emit();
+         else if (!wasEnabled && m_current.enabled.value)
+             m_events.enable.emit();
+-        else if (m_current.enabled.value && m_current.enabled.isEnablePending && m_current.enabled.isDisablePending)
++        else if (m_current.enabled.value && m_current.enabled.isEnablePending)
+             m_events.reset.emit();
+         else
+             m_events.onCommit.emit();

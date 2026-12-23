@@ -98,6 +98,20 @@ def default_services(shell="dms"):
     if shell == "dms":
         # DMS's on-screen keyboard (the inlineKeyboard plugin) types through it.
         services.append({"name": "ydotoold", "command": ["ydotoold"]})
+    else:
+        # hyper-shell's on-screen keyboard follows the focus in X11 applications
+        # over the accessibility bus (see ACCESSIBILITY_VARIABLES). One call
+        # starts the bus (the session bus activates at-spi-bus-launcher) and
+        # sets the flag GTK, Qt, Chromium/Electron and Firefox read to report
+        # to it, as GNOME does while a screen reader runs; it exits at once and
+        # cleanly, so it stays down. Left out without dbus-send.
+        services.append({
+            "name": "accessibility-bus",
+            "command": ["dbus-send", "--session", "--print-reply", "--dest=org.a11y.Bus", "/org/a11y/bus",
+                        "org.freedesktop.DBus.Properties.Set", "string:org.a11y.Status", "string:IsEnabled",
+                        "variant:boolean:true"],
+            "optional": True,
+        })
     # Some convertibles report their tablet mode switch only while the sensor
     # hub's accelerometer is on; monitor-sensor keeps it claimed through
     # iio-sensor-proxy. Left out where iio-sensor-proxy is not installed.
@@ -106,6 +120,22 @@ def default_services(shell="dms"):
 
 
 DEFAULT_SERVICES = default_services()
+
+# What a hyper-shell session adds to the environment of Hyprland and so of
+# every application, so that applications report their focused text field on
+# the accessibility bus, where hyper-shell's on-screen keyboard (Quickshell's
+# AccessibleFocus) sees it for X11 applications, which have no Wayland text
+# input. GTK 3 loads its accessibility bridge by itself (unless NO_AT_BRIDGE=1)
+# and GTK 4 always talks to the bus; Qt reports only when told to; Firefox and
+# Thunderbird read GNOME_ACCESSIBILITY, Chromium and Electron the IsEnabled
+# flag the accessibility-bus service sets, ACCESSIBILITY_ENABLED besides. X11
+# clients on Xwayland find the bus through org.a11y.Bus on the session bus. The
+# login session's own values win. A DMS session gets none of them.
+ACCESSIBILITY_VARIABLES = {
+    "QT_LINUX_ACCESSIBILITY_ALWAYS_ON": "1",
+    "GNOME_ACCESSIBILITY": "1",
+    "ACCESSIBILITY_ENABLED": "1",
+}
 
 # "auto" follows the tablet mode switch of a convertible (Hyprland's binds for
 # switch:on:tablet-mode and switch:off:tablet-mode report it); "on" and "off"
@@ -660,6 +690,9 @@ class Session:
         env["HYPERDE_TABLET_MODE_FILE"] = str(self.tablet_path)
         # Which desktop shell runs, for Hyprland's config (its keys) and the shell.
         env["HYPERDE_SHELL"] = self.config.shell
+        if self.config.shell == "hyper-shell":
+            for name, value in ACCESSIBILITY_VARIABLES.items():
+                env.setdefault(name, value)
         env.setdefault("XDG_CURRENT_DESKTOP", "Hyprland")
         env.setdefault("XDG_SESSION_DESKTOP", "Hyprland")
         env["XDG_SESSION_TYPE"] = "wayland"

@@ -173,8 +173,17 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(config.shell, "hyper-shell")
         self.assertEqual(
             [(s.name, s.command) for s in config.services],
-            [("hyper-shell", ["hyper-shell"]), ("mpvbackground", ["mpvbackground-daemon"]), ("accelerometer", ["monitor-sensor", "--accel"])],
+            [
+                ("hyper-shell", ["hyper-shell"]),
+                ("mpvbackground", ["mpvbackground-daemon"]),
+                ("accessibility-bus", ["dbus-send", "--session", "--print-reply", "--dest=org.a11y.Bus", "/org/a11y/bus",
+                                       "org.freedesktop.DBus.Properties.Set", "string:org.a11y.Status", "string:IsEnabled",
+                                       "variant:boolean:true"]),
+                ("accelerometer", ["monitor-sensor", "--accel"]),
+            ],
         )
+        self.assertTrue(next(s for s in config.services if s.name == "accessibility-bus").optional)
+        self.assertNotIn("accessibility-bus", [s.name for s in hyperde.load_config(self.write("")).services])
         self.assertEqual(hyperde.load_config(self.dir / "missing.toml").shell, "dms")
 
     def test_set_shell_writes_a_new_file(self):
@@ -261,6 +270,30 @@ class PrefixTests(unittest.TestCase):
         self.assertEqual(env["MPVBACKGROUND_CONFIG_DIR"], f"{tmp}/config/hyperde/mpvbackground")
         self.assertEqual(env["HYPERDE_ROOT"], tmp)
         self.assertEqual(env["HYPERDE_SHELL"], "dms")
+
+
+    def test_hyper_shell_session_turns_accessibility_on(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            variables = {"HYPERDE_ROOT": tmp, "PATH": "/usr/bin:/bin", "XDG_CONFIG_HOME": f"{tmp}/config"}
+            names = ("QT_LINUX_ACCESSIBILITY_ALWAYS_ON", "GNOME_ACCESSIBILITY", "ACCESSIBILITY_ENABLED")
+
+            def env_for(shell, extra=None):
+                config = hyperde.Config(hyprland_config=root / "hyprland.lua", compositor=["x"], hyprctl=["y"], services=[], shell=shell)
+                with unittest.mock.patch.dict(os.environ, dict(variables, **(extra or {}))):
+                    for name in names:
+                        if name not in (extra or {}):
+                            os.environ.pop(name, None)
+                    return hyperde.Session(config, root, root).base_env()
+
+            env = env_for("hyper-shell")
+            self.assertEqual([env.get(name) for name in names], ["1", "1", "1"])
+            env = env_for("dms")
+            self.assertEqual([env.get(name) for name in names], [None, None, None])
+            # The login session's own values win.
+            env = env_for("hyper-shell", {"QT_LINUX_ACCESSIBILITY_ALWAYS_ON": "0"})
+            self.assertEqual(env["QT_LINUX_ACCESSIBILITY_ALWAYS_ON"], "0")
+            self.assertEqual(env["GNOME_ACCESSIBILITY"], "1")
 
 
 class SettingsTests(unittest.TestCase):
