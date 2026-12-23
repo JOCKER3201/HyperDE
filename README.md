@@ -396,7 +396,8 @@ PipeWire, PAM, polkit, libmpv, GTK 4 and libadwaita. DMS needs `matugen` at
 run time; some plugins need their own programs (for example quickCapture uses
 gpu-screen-recorder, wf-recorder, ImageMagick and tesseract, and inlineKeyboard
 types through ydotool). A hyper-shell session wants at-spi2-core (the
-accessibility bus) and `dbus-send` at run time for its on-screen keyboard.
+accessibility bus) and `dbus-send` at run time for its on-screen keyboard, and
+wlsunset for the Night Light tile of its quick settings.
 
 DMS's own Go tests read `DMS_CONFIG_DIR` and `HYPRLAND_CONFIG` once
 `patches/dms/0010` is applied; the patch makes them unset both, but run them
