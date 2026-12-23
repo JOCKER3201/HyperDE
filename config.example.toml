@@ -4,6 +4,12 @@
 # DankMaterialShell, the mpvbackground daemon (video screensaver and
 # wallpaper) and ydotoold (through which DMS's on-screen keyboard types).
 
+# The desktop shell: "dms" (DankMaterialShell, the default) or "hyper-shell"
+# (Android's interface, from the hyper-shell package). `hyperde shell
+# hyper-shell` writes it here; the next session runs it, and Hyprland's config
+# gives it Android's keys.
+# shell = "dms"
+
 # Hyprland's config file for the HyperDE session. It is passed to Hyprland
 # with --config and in $HYPRLAND_CONFIG, and DMS writes its dms/*.lua files
 # for Hyprland next to it.
@@ -24,7 +30,8 @@
 # Services, started once Hyprland answers on its IPC socket and reports its
 # environment, in this order. Commands are looked up in PATH, which starts
 # with HyperDE's prefixes. Listing any [[service]] replaces the default list,
-# so keep DMS, mpvbackground, ydotoold and accelerometer in it.
+# so keep the shell (DMS or hyper-shell), mpvbackground, ydotoold (only DMS
+# needs it) and accelerometer in it.
 #
 # A service that exits with a non-zero status is started again after
 # restart_delay seconds, unless it crashed more than max_restarts times within

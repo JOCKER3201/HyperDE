@@ -28,6 +28,11 @@ mpvbackground daemon (video screensaver and wallpaper) by default. A service tha
 a short pause, one that exits cleanly stays down, and all of them stop when
 the compositor ends.
 
+The desktop shell is DankMaterialShell, or hyper-shell (Android's interface,
+a package of its own) with `shell = "hyper-shell"` in the settings, which
+`hyperde shell hyper-shell` writes; the next session runs it, and Hyprland's
+config learns which one from $HYPERDE_SHELL.
+
 `hyperde ctl [SERVICE [start|stop|restart|toggle|status]]` controls the
 services of the running session through its control socket ($HYPERDE_SOCKET).
 """
@@ -80,16 +85,27 @@ SHELL_ONLY_VARIABLES = frozenset({"PWD", "OLDPWD", "SHLVL", "_"})
 # An environment report carries a whole environment.
 MAX_REQUEST = 1 << 20
 
-DEFAULT_SERVICES = [
-    {"name": "dms", "command": ["dms", "run"]},
-    {"name": "mpvbackground", "command": ["mpvbackground-daemon"], "restart_delay": 1},
-    # DMS's on-screen keyboard (the inlineKeyboard plugin) types through it.
-    {"name": "ydotoold", "command": ["ydotoold"]},
+# The desktop shells a session can run: DankMaterialShell, or hyper-shell
+# (Android's interface, a package of its own).
+SHELLS = ("dms", "hyper-shell")
+
+
+def default_services(shell="dms"):
+    """The services a session starts when the settings list none: the shell,
+    the mpvbackground daemon and what the shell needs."""
+    services = [{"name": "dms", "command": ["dms", "run"]}] if shell == "dms" else [{"name": "hyper-shell", "command": ["hyper-shell"]}]
+    services.append({"name": "mpvbackground", "command": ["mpvbackground-daemon"], "restart_delay": 1})
+    if shell == "dms":
+        # DMS's on-screen keyboard (the inlineKeyboard plugin) types through it.
+        services.append({"name": "ydotoold", "command": ["ydotoold"]})
     # Some convertibles report their tablet mode switch only while the sensor
     # hub's accelerometer is on; monitor-sensor keeps it claimed through
     # iio-sensor-proxy. Left out where iio-sensor-proxy is not installed.
-    {"name": "accelerometer", "command": ["monitor-sensor", "--accel"], "optional": True},
-]
+    services.append({"name": "accelerometer", "command": ["monitor-sensor", "--accel"], "optional": True})
+    return services
+
+
+DEFAULT_SERVICES = default_services()
 
 # "auto" follows the tablet mode switch of a convertible (Hyprland's binds for
 # switch:on:tablet-mode and switch:off:tablet-mode report it); "on" and "off"
@@ -129,6 +145,7 @@ class Config:
     # they start with the session's own environment.
     env_timeout: float = 10.0
     tablet_mode: str = "auto"
+    shell: str = "dms"
 
 
 def xdg_dir(variable, fallback):
@@ -343,8 +360,12 @@ def load_config(path=None):
     compositor = [part.replace("{config}", str(hyprland_config)) for part in _command(compositor, f"{path}: compositor")]
     hyprctl = _command(data.get("hyprctl", ["hyprctl"]), f"{path}: hyprctl")
 
+    shell = _require(data, "shell", str, str(path), "dms")
+    if shell not in SHELLS:
+        raise ConfigError(f"{path}: 'shell' must be one of {', '.join(SHELLS)}")
+
     services = []
-    tables = data.get("service", DEFAULT_SERVICES)
+    tables = data.get("service", default_services(shell))
     if not isinstance(tables, list):
         raise ConfigError(f"{path}: 'service' must be an array of tables ([[service]])")
     for index, table in enumerate(tables):
@@ -377,7 +398,34 @@ def load_config(path=None):
     tablet_mode = _require(data, "tablet_mode", str, str(path), "auto")
     if tablet_mode not in TABLET_MODES:
         raise ConfigError(f"{path}: 'tablet_mode' must be one of {', '.join(TABLET_MODES)}")
-    return Config(hyprland_config=hyprland_config, compositor=compositor, hyprctl=hyprctl, services=services, tablet_mode=tablet_mode, **timeouts)
+    return Config(hyprland_config=hyprland_config, compositor=compositor, hyprctl=hyprctl, services=services, tablet_mode=tablet_mode, shell=shell, **timeouts)
+
+
+def set_shell(path, shell):
+    """Writes `shell = "<shell>"` into the settings file, a new file if there is
+    none, keeping everything else: a top-level key comes before the first table."""
+    if shell not in SHELLS:
+        raise ConfigError(f"the shell must be one of {', '.join(SHELLS)}")
+    path = pathlib.Path(path)
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    setting = f'shell = "{shell}"'
+    first_table = next((i for i, line in enumerate(lines) if line.lstrip().startswith("[")), len(lines))
+    for i in range(first_table):
+        stripped = lines[i].lstrip()
+        if stripped.startswith("shell") and stripped[5:].lstrip().startswith("="):
+            lines[i] = setting
+            break
+    else:
+        lines[first_table:first_table] = [setting, ""] if first_table < len(lines) else [setting]
+    text = "\n".join(lines) + "\n"
+    try:
+        tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        raise ConfigError(f"{path}: {error}") from error
+    path.parent.mkdir(parents=True, exist_ok=True)
+    staging = path.with_name(path.name + ".new")
+    staging.write_text(text, encoding="utf-8")
+    staging.replace(path)
 
 
 # --- the compositor instance -------------------------------------------------
@@ -610,6 +658,8 @@ class Session:
                 env[variable] = str(settings_home() / name)
         env["HYPERDE_ROOT"] = str(self.root)
         env["HYPERDE_TABLET_MODE_FILE"] = str(self.tablet_path)
+        # Which desktop shell runs, for Hyprland's config (its keys) and the shell.
+        env["HYPERDE_SHELL"] = self.config.shell
         env.setdefault("XDG_CURRENT_DESKTOP", "Hyprland")
         env.setdefault("XDG_SESSION_DESKTOP", "Hyprland")
         env["XDG_SESSION_TYPE"] = "wayland"
@@ -631,6 +681,7 @@ class Session:
         env["HYPRLAND_INSTANCE_SIGNATURE"] = self.instance.signature
         env["HYPERDE_SOCKET"] = str(self.socket_path)
         env["HYPERDE_TABLET_MODE_FILE"] = str(self.tablet_path)
+        env["HYPERDE_SHELL"] = self.config.shell
         return env
 
     def tablet_state(self):
@@ -1037,6 +1088,20 @@ def run_report_env(args):
     return 0
 
 
+def run_shell(args):
+    path = pathlib.Path(args.config) if args.config else default_config_path()
+    current = load_config(path).shell
+    if not args.name:
+        print(current)
+        return 0
+    if args.name != current:
+        set_shell(path, args.name)
+    running = os.environ.get("HYPERDE_SHELL")
+    if running and running != args.name:
+        print(f"hyperde: the next session runs {args.name}; log out and back in to switch")
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="hyperde",
@@ -1059,6 +1124,8 @@ def main(argv=None):
         help="auto: follow the tablet mode switch; on, off: hold it; switch-on, switch-off: what Hyprland's switch binds report (default: status)",
     )
     tablet.add_argument("--socket", help="control socket (default: $HYPERDE_SOCKET)")
+    shell = commands.add_parser("shell", help="show the desktop shell, or choose the one the next session runs")
+    shell.add_argument("name", nargs="?", choices=SHELLS, help="dms (DankMaterialShell) or hyper-shell; without it, show the current one")
     report = commands.add_parser("report-env", help="hand the session Hyprland's environment (Hyprland runs it when the session asks)")
     report.add_argument("--socket", help="control socket (default: $HYPERDE_SOCKET)")
     args = parser.parse_args(argv)
@@ -1067,6 +1134,8 @@ def main(argv=None):
             return run_ctl(args)
         if args.command == "tablet":
             return run_tablet(args)
+        if args.command == "shell":
+            return run_shell(args)
         if args.command == "report-env":
             return run_report_env(args)
         return run_session(args)

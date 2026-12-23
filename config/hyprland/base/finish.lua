@@ -36,3 +36,32 @@ hl.bind("SUPER + SHIFT + B", hl.dsp.exec_cmd("hyperde ctl dms restart"), { descr
 -- the DMS plugin keyboardShortcuts on the focused screen. As a release bind it
 -- does not fire when Super was part of a combination such as SUPER+Q.
 hl.bind("Super_L", hl.dsp.exec_cmd("dms ipc call widget toggle keyboardShortcuts"), { release = true, description = "Show keyboard shortcuts" })
+
+-- With hyper-shell as the desktop shell (`hyperde shell hyper-shell` and a new session; HyperDE tells Hyprland in
+-- $HYPERDE_SHELL), Android's keys call hyper-shell instead of the DMS keys above: Super alone for all apps (also
+-- Super+Space), Super+Tab for recent apps, Super+N for the notifications, Super+L to lock. A shell started again
+-- takes the session lock back. The power key is left to the system.
+if os.getenv("HYPERDE_SHELL") == "hyper-shell" then
+    hl.config({ misc = { allow_session_lock_restore = true } })
+
+    -- hyper-shell moves its surfaces itself, as Android does (the shade follows the finger, the overview's live tile
+    -- shrinks out of the windows); a fade or pop-in of Hyprland's on top would show the windows through them.
+    hl.layer_rule({ name = "hyper-shell-no-anim", match = { namespace = "^hyper-shell:.*$" }, no_anim = true })
+
+    hl.unbind("SUPER + B")
+    hl.bind("SUPER + B", hl.dsp.exec_cmd("hyperde ctl hyper-shell toggle"), { description = "Toggle hyper-shell on/off" })
+    hl.unbind("SUPER + SHIFT + B")
+    hl.bind("SUPER + SHIFT + B", hl.dsp.exec_cmd("hyperde ctl hyper-shell restart"), { description = "Restart hyper-shell" })
+
+    hl.unbind("Super_L")
+    hl.bind("Super_L", hl.dsp.exec_cmd("hyper-shell ipc shell drawer"), { release = true, description = "All apps" })
+    for key, call in pairs({
+        ["SUPER + space"] = { "shell drawer", "All apps" },
+        ["SUPER + Tab"] = { "shell recents", "Recent apps" },
+        ["SUPER + N"] = { "shell shade notifications", "Notifications" },
+        ["SUPER + L"] = { "shell lock", "Lock the session" },
+    }) do
+        hl.unbind(key)
+        hl.bind(key, hl.dsp.exec_cmd("hyper-shell ipc " .. call[1]), { description = call[2] })
+    end
+end

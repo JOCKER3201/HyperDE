@@ -168,8 +168,47 @@ class ConfigTests(unittest.TestCase):
         (service,) = config.services
         self.assertEqual((service.name, service.command, service.restart_delay, service.max_restarts, service.optional), ("shell", ["shell", "--flag"], 0.5, 1, True))
 
+    def test_hyper_shell_runs_in_place_of_dms(self):
+        config = hyperde.load_config(self.write('shell = "hyper-shell"\n'))
+        self.assertEqual(config.shell, "hyper-shell")
+        self.assertEqual(
+            [(s.name, s.command) for s in config.services],
+            [("hyper-shell", ["hyper-shell"]), ("mpvbackground", ["mpvbackground-daemon"]), ("accelerometer", ["monitor-sensor", "--accel"])],
+        )
+        self.assertEqual(hyperde.load_config(self.dir / "missing.toml").shell, "dms")
+
+    def test_set_shell_writes_a_new_file(self):
+        path = self.dir / "new" / "config.toml"
+        hyperde.set_shell(path, "hyper-shell")
+        self.assertEqual(path.read_text(), 'shell = "hyper-shell"\n')
+        self.assertEqual(hyperde.load_config(path).shell, "hyper-shell")
+
+    def test_set_shell_keeps_the_rest_and_puts_the_key_before_the_tables(self):
+        path = self.write("""
+            # my settings
+            tablet_mode = "on"
+
+            [[service]]
+            name = "shell"
+            command = ["x"]
+        """)
+        hyperde.set_shell(path, "hyper-shell")
+        config = hyperde.load_config(path)
+        self.assertEqual((config.shell, config.tablet_mode, [s.name for s in config.services]), ("hyper-shell", "on", ["shell"]))
+        self.assertIn("# my settings", path.read_text())
+        hyperde.set_shell(path, "dms")
+        text = path.read_text()
+        self.assertEqual(text.count("shell = "), 1)
+        self.assertEqual(hyperde.load_config(path).shell, "dms")
+
+    def test_set_shell_rejects_an_unknown_shell(self):
+        with self.assertRaises(hyperde.ConfigError):
+            hyperde.set_shell(self.dir / "config.toml", "kde")
+
     def test_bad_files_are_rejected(self):
         cases = [
+            'shell = "kde"',
+            'shell = 1',
             'hyprland_config = 5',
             'env_timeout = -1',
             'tablet_mode = "sideways"',
@@ -221,6 +260,7 @@ class PrefixTests(unittest.TestCase):
         self.assertEqual(env["DMS_CONFIG_DIR"], f"{tmp}/config/hyperde/dms")
         self.assertEqual(env["MPVBACKGROUND_CONFIG_DIR"], f"{tmp}/config/hyperde/mpvbackground")
         self.assertEqual(env["HYPERDE_ROOT"], tmp)
+        self.assertEqual(env["HYPERDE_SHELL"], "dms")
 
 
 class SettingsTests(unittest.TestCase):
