@@ -231,6 +231,37 @@ require("dms.animations")
 Updating HyperDE updates `defaults` and `finish`; the user's own settings and
 DMS's files stay as they are.
 
+### Workspaces per monitor
+
+Every monitor holds its own ten workspaces, by the monitors' positions: the
+leftmost one 1-10, the next one to its right 11-20, and so on (one above
+another: the upper one first). Super+1 to Super+0 reach the ten of the focused
+monitor, as Hyprland's `r~N` skips the numbers its rules give another monitor.
+The session keeps the order and the workspace rules for it in
+`hyperde/workspaces.lua` next to Hyprland's config
+(`~/.config/hyperde/hyprland/hyperde/workspaces.lua`), which `defaults` loads
+as the module `hyperde.workspaces`. It
+looks at the order once Hyprland is up and whenever a monitor comes or goes or
+the config is loaded again (the monitors' places are set in the config, e.g.
+DMS's display settings, or by hand in `dms/outputs-user.lua`). When the order
+changes, the workspaces of every monitor that moved get the numbers of its new
+ten, each keeping its place among the ten (Hyprland's
+`hl.dsp.workspace.change_id`, so windows stay where they are), the file is
+written anew and Hyprland loads its config again. A monitor that is unplugged
+keeps its place and its numbers: Hyprland keeps its workspaces on another
+monitor meanwhile, and they go back when it comes back. A new monitor takes its
+place by position, and those to its right move on.
+
+The file sets `hyperde` for rules of your own that follow a monitor whatever
+its numbers: `hyperde.workspace(output, desk)` is the workspace of desk 1-10 of
+an output (nil for an output it does not know), e.g.
+
+```lua
+hl.window_rule({ match = { class = "^firefox$" }, workspace = tostring(hyperde.workspace("DP-2", 3) or 3) })
+```
+
+Rules with fixed numbers of your own come after `defaults` and win.
+
 HyperDE's Hyprland can turn a finger resting on a touchscreen into a right
 click (`patches/hyprland/0001`, options `input.touchdevice.long_press_right_click`
 and `long_press_time`, off and 500 ms in Hyprland itself); `defaults` turns it

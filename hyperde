@@ -33,6 +33,15 @@ a package of its own) with `shell = "hyper-shell"` in the settings, which
 `hyperde shell hyper-shell` writes; the next session runs it, and Hyprland's
 config learns which one from $HYPERDE_SHELL.
 
+Every monitor holds its own ten workspaces, by the monitors' positions: the
+leftmost 1-10, the next one to its right 11-20, and so on. The order goes to
+hyperde/workspaces.lua next to Hyprland's config (by default
+~/.config/hyperde/hyprland/hyperde/workspaces.lua) with the workspace rules,
+which HyperDE's Hyprland config loads; when the order changes the workspaces of the
+monitors that moved are numbered anew (each keeps its place among its
+monitor's ten) and Hyprland reloads its config. An unplugged monitor keeps its
+place.
+
 `hyperde ctl [SERVICE [start|stop|restart|toggle|status]]` controls the
 services of the running session through its control socket ($HYPERDE_SOCKET).
 """
@@ -616,6 +625,210 @@ def rotation_lua(rule):
             f"hl.config({{ input = {{ touchdevice = {{ transform = {transform} }}, tablet = {{ transform = {transform} }} }} }})")
 
 
+# --- workspaces per monitor -----------------------------------------------------
+
+# Each monitor holds DESKS_PER_MONITOR workspaces, by the monitors' order: the
+# one at index k (from 0) holds k * DESKS_PER_MONITOR + 1 to (k + 1) *
+# DESKS_PER_MONITOR, its first one being where the monitor starts.
+DESKS_PER_MONITOR = 10
+# Where a workspace waits while the workspaces are numbered anew, clear of
+# every number in use (a monitor's workspaces may change places with another's).
+DESK_TEMPORARY_BASE = 1_000_000
+# The events of Hyprland's event socket after which the order is looked at
+# again: a monitor came or went, or the config (with the monitors' positions)
+# was loaded again.
+DESK_EVENTS = frozenset({"monitoradded", "monitoraddedv2", "monitorremoved", "monitorremovedv2", "configreloaded"})
+
+
+def desk_order_path(hyprland_config):
+    """The file with the monitors' order and the workspace rules that follow
+    from it, next to Hyprland's config, which loads it as the module
+    hyperde.workspaces (hyperde-base/defaults.lua)."""
+    return pathlib.Path(hyprland_config).parent / "hyperde" / "workspaces.lua"
+
+
+def desk_block(index):
+    """The workspace numbers of the monitor at index (from 0) in the order."""
+    first = index * DESKS_PER_MONITOR + 1
+    return range(first, first + DESKS_PER_MONITOR)
+
+
+def connected_monitors(monitors):
+    """The names of the monitors in `hyprctl -j monitors all` that are on, by
+    their positions: from the left, then from the top."""
+    usable = [m for m in monitors if isinstance(m, dict) and isinstance(m.get("name"), str) and m["name"] and not m.get("disabled")]
+    usable.sort(key=lambda m: (m.get("x", 0), m.get("y", 0), m["name"]))
+    return [m["name"] for m in usable]
+
+
+def monitor_order(saved, monitors):
+    """The order of the outputs, index k holding the workspaces of
+    desk_block(k): the connected monitors by their positions; an output of the
+    saved order that is not connected keeps its place, the connected ones take
+    the other places in their order and the rest come after."""
+    connected = connected_monitors(monitors)
+    places = [None if name in connected else name for name in dict.fromkeys(saved)]
+    waiting = iter(connected)
+    order = [place if place is not None else next(waiting) for place in places]
+    order.extend(waiting)
+    return order
+
+
+def desk_renumbering(old, new, workspaces):
+    """[(id, new id)] for `hyprctl -j workspaces`, the order changing from old
+    to new. A workspace of an output's old ten belongs to that output wherever
+    it stands (Hyprland keeps an unplugged output's workspaces on another
+    monitor): when the output moved, it goes to the same place of its new ten.
+    A workspace outside every old ten on an output new to the order goes to that
+    output's free numbers, lowest first. Special and named workspaces, and those
+    of an output that keeps its place, stay."""
+    numbered = [ws for ws in workspaces if isinstance(ws, dict) and isinstance(ws.get("id"), int) and ws["id"] > 0]
+    moves = []
+    strays = []
+    for ws in numbered:
+        index = (ws["id"] - 1) // DESKS_PER_MONITOR
+        if index < len(old):
+            owner = old[index]
+            if owner in new:
+                before, after = desk_block(index), desk_block(new.index(owner))
+                if before != after:
+                    moves.append((ws["id"], after[before.index(ws["id"])]))
+            continue
+        output = ws.get("monitor")
+        if output in new and output not in old and ws["id"] not in desk_block(new.index(output)):
+            strays.append((ws["id"], desk_block(new.index(output))))
+    leaving = {source for source, _ in moves} | {source for source, _ in strays}
+    taken = {ws["id"] for ws in numbered if ws["id"] not in leaving} | {target for _, target in moves}
+    for source, block in strays:
+        free = next((number for number in block if number not in taken), None)
+        if free is not None:
+            moves.append((source, free))
+            taken.add(free)
+    return moves
+
+
+def desk_renumbering_lua(moves):
+    """The Lua that numbers the workspaces anew: each goes to a temporary number
+    first, so that two monitors may trade their numbers."""
+    calls = [(source, DESK_TEMPORARY_BASE + target) for source, target in moves]
+    calls += [(DESK_TEMPORARY_BASE + target, target) for _, target in moves]
+    return "\n".join(f"pcall(hl.dispatch, hl.dsp.workspace.change_id({{ workspace = {source}, id = {target} }}))" for source, target in calls)
+
+
+def desk_placements(order, monitors, workspaces):
+    """[(id, output)]: the workspaces of a connected output's ten that stand on
+    another monitor (where Hyprland put them while their output was away) go
+    back to it."""
+    connected = set(connected_monitors(monitors))
+    moves = []
+    for ws in workspaces:
+        if not isinstance(ws, dict) or not isinstance(ws.get("id"), int) or ws["id"] <= 0:
+            continue
+        index = (ws["id"] - 1) // DESKS_PER_MONITOR
+        if index < len(order) and order[index] in connected and ws.get("monitor") != order[index]:
+            moves.append((ws["id"], order[index]))
+    return moves
+
+
+def desk_placements_lua(moves):
+    return "\n".join(f"pcall(hl.dispatch, hl.dsp.workspace.move({{ workspace = {number}, monitor = {lua_string(output)} }}))" for number, output in moves)
+
+
+def desk_order_lua(order):
+    """The file with the monitors' order: Hyprland's workspace rules for it, and
+    `hyperde` for rules of the user's that follow a monitor (hyperde.workspace)."""
+    names = ", ".join(lua_string(name) for name in order)
+    lines = [
+        "-- HyperDE's workspaces per monitor, written by hyperde from the monitors' positions: the leftmost monitor holds",
+        f"-- workspaces 1-{DESKS_PER_MONITOR}, the next one to its right {DESKS_PER_MONITOR + 1}-{2 * DESKS_PER_MONITOR}, and so on; an unplugged monitor keeps its place. hyperde writes",
+        "-- this file anew (and numbers the workspaces anew) when the order changes, so do not edit it.",
+        f"local order = {{ {names} }}",
+        "",
+        "hyperde = hyperde or {}",
+        "hyperde.order = order",
+        f"-- The workspace of desk `desk` (1-{DESKS_PER_MONITOR}) of an output, nil for an output not in the order.",
+        "function hyperde.workspace(output, desk)",
+        "    for index, name in ipairs(order) do",
+        "        if name == output then",
+        f"            return (index - 1) * {DESKS_PER_MONITOR} + desk",
+        "        end",
+        "    end",
+        "    return nil",
+        "end",
+        "",
+    ]
+    for index, name in enumerate(order):
+        for number in desk_block(index):
+            default = ", default = true" if number == desk_block(index)[0] else ""
+            lines.append(f"hl.workspace_rule({{ workspace = {lua_string(str(number))}, monitor = {lua_string(name)}{default} }})")
+    lines += ["", "return hyperde", ""]
+    return "\n".join(lines)
+
+
+def read_desk_order(path):
+    """The order kept in the file desk_order_lua wrote; [] when there is none."""
+    try:
+        text = path.read_text()
+    except (OSError, UnicodeDecodeError):
+        return []
+    match = re.search(r"^local order = \{(.*)\}$", text, re.M)
+    if not match:
+        return []
+    names = re.findall(r'"((?:[^"\\]|\\.)*)"', match.group(1))
+    return [re.sub(r"\\(\d{3}|.)", lambda m: chr(int(m.group(1))) if m.group(1).isdigit() else m.group(1), name) for name in names]
+
+
+class HyprlandEvents:
+    """Hyprland's event socket (.socket2.sock) of one instance, read without
+    blocking: the names of the events that came."""
+
+    MAX_LINE = 1 << 16
+
+    def __init__(self):
+        self.sock = None
+        self.pending = b""
+        self.signature = None
+
+    def connect(self, path, signature, selector):
+        self.close(selector)
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.connect(str(path))
+        except OSError:
+            sock.close()
+            return False
+        sock.setblocking(False)
+        selector.register(sock, selectors.EVENT_READ, "hyprland-events")
+        self.sock, self.signature = sock, signature
+        return True
+
+    def read(self, selector):
+        """The names of the events that came; None once the socket closed."""
+        try:
+            data = self.sock.recv(65536)
+        except BlockingIOError:
+            return set()
+        except OSError:
+            data = b""
+        if not data:
+            self.close(selector)
+            return None
+        *lines, self.pending = (self.pending + data).split(b"\n")
+        self.pending = self.pending[-self.MAX_LINE:]
+        return {line.split(b">>", 1)[0].decode(errors="replace") for line in lines if b">>" in line}
+
+    def close(self, selector):
+        sock, self.sock = self.sock, None
+        self.pending = b""
+        self.signature = None
+        if sock is not None:
+            try:
+                selector.unregister(sock)
+            except (KeyError, ValueError):
+                pass
+            sock.close()
+
+
 class OrientationWatcher:
     """Follows the accelerometer's orientation through iio-sensor-proxy's
     monitor-sensor, which holds a claim on the accelerometer while it runs.
@@ -839,6 +1052,14 @@ class Session:
         self.rotation_published = None
         self.rotation_retry = 0.0
         self.rotation_problem = None
+        # Workspaces per monitor: the order of the monitors is looked at once
+        # Hyprland is up and after the events in DESK_EVENTS (desk_check is
+        # when, None when nothing waits).
+        self.desk_path = desk_order_path(config.hyprland_config)
+        self.events = HyprlandEvents()
+        self.next_events_connect = 0.0
+        self.desk_check = None
+        self.desk_problem = None
         self.compositor = None
         self.instance = None
         self.instance_seen = 0.0
@@ -1049,6 +1270,85 @@ class Session:
         self.publish_rotation()
         return {"ok": True, "rotation": self.rotation_state()}
 
+    def follow_desk_events(self, now):
+        """Keeps Hyprland's event socket open, and looks at the monitors' order
+        when it is due."""
+        if self.instance is None:
+            return
+        if self.events.sock is None and now >= self.next_events_connect:
+            self.next_events_connect = now + 2.0
+            path = self.runtime_dir / "hypr" / self.instance.signature / ".socket2.sock"
+            if self.events.connect(path, self.instance.signature, self.selector):
+                log.info("following Hyprland's events for the workspaces per monitor")
+        if self.desk_check is not None and now >= self.desk_check:
+            self.desk_check = None
+            self.update_desks(now)
+
+    def read_desk_events(self, now):
+        names = self.events.read(self.selector)
+        if names and names & DESK_EVENTS:
+            # A monitor's coming or going brings several events, and moves workspaces.
+            self.desk_check = now + 0.5
+
+    def desk_hyprctl(self, request, env):
+        """Runs `hyprctl --instance <instance> <request>`; its output."""
+        result = subprocess.run(self.config.hyprctl + ["--instance", self.instance.signature] + request, capture_output=True, text=True, timeout=5, check=False, env=env)
+        return result.stdout
+
+    def desk_query(self, what, env):
+        value = json.loads(self.desk_hyprctl(["-j"] + what, env))
+        if not isinstance(value, list):
+            raise ValueError(f"hyprctl -j {' '.join(what)} gave no list")
+        return value
+
+    def update_desks(self, now):
+        """Gives every monitor its ten workspaces by the monitors' order: numbers
+        the workspaces of the monitors that moved anew, writes the order and the
+        workspace rules for Hyprland's config and has Hyprland load it, and takes
+        workspaces back to their monitor."""
+        env = self.base_env()
+        try:
+            monitors = self.desk_query(["monitors", "all"], env)
+            workspaces = self.desk_query(["workspaces"], env)
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            problem = f"cannot read the monitors and workspaces: {error}"
+            if problem != self.desk_problem:
+                log.warning("workspaces per monitor: %s", problem)
+            self.desk_problem = problem
+            self.desk_check = now + 5
+            return
+        self.desk_problem = None
+        if not connected_monitors(monitors):
+            return
+        saved = read_desk_order(self.desk_path)
+        order = monitor_order(saved, monitors)
+        moves = desk_renumbering(saved, order, workspaces)
+        try:
+            if moves:
+                self.desk_hyprctl(["eval", desk_renumbering_lua(moves)], env)
+                log.info("workspaces per monitor: numbered anew for the order %s: %s", " ".join(order),
+                         ", ".join(f"{source}->{target}" for source, target in moves))
+            text = desk_order_lua(order)
+            try:
+                written = self.desk_path.read_text()
+            except (OSError, UnicodeDecodeError):
+                written = None
+            if text != written:
+                self.desk_path.parent.mkdir(parents=True, exist_ok=True)
+                staging = self.desk_path.with_name(self.desk_path.name + ".new")
+                staging.write_text(text)
+                os.replace(staging, self.desk_path)
+                log.info("workspaces per monitor: order %s written to %s", " ".join(order), self.desk_path)
+                # The workspace rules, and the user's rules that follow a monitor, come with the config.
+                self.desk_hyprctl(["reload"], env)
+            placements = desk_placements(order, monitors, self.desk_query(["workspaces"], env))
+            if placements:
+                self.desk_hyprctl(["eval", desk_placements_lua(placements)], env)
+                log.info("workspaces per monitor: back to their monitors: %s", ", ".join(f"{number}->{output}" for number, output in placements))
+        except (OSError, subprocess.SubprocessError, ValueError) as error:
+            log.warning("workspaces per monitor: %s", error)
+            self.desk_check = now + 5
+
     def open_control_socket(self):
         self.socket_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         try:
@@ -1173,6 +1473,7 @@ class Session:
         if self.instance is not None and not process_alive(self.instance.pid):
             log.warning("Hyprland instance %s is gone", self.instance.signature)
             self.instance = None
+            self.events.close(self.selector)
         if self.instance is not None or now < self.next_discovery:
             return
         self.next_discovery = now + 0.5
@@ -1193,6 +1494,10 @@ class Session:
         self.instance_seen = now
         self.last_signature = found.signature
         self.request_environment(found)
+        self.events.close(self.selector)
+        self.next_events_connect = 0.0
+        # Hyprland adds its monitors right after it starts.
+        self.desk_check = now + 1.0
 
     def request_environment(self, instance):
         """Has Hyprland run `hyperde report-env`, so the report holds the
@@ -1284,6 +1589,9 @@ class Session:
                     elif key.data == "sensor":
                         if self.sensor.proc is not None and self.sensor.read(self.selector, time.monotonic()):
                             self.update_rotation(time.monotonic())
+                    elif key.data == "hyprland-events":
+                        if self.events.sock is not None:
+                            self.read_desk_events(time.monotonic())
                     else:
                         try:
                             wake_read.recv(512)
@@ -1303,6 +1611,7 @@ class Session:
                     if self.sensor.due(now):
                         self.sensor.start(self.base_env(), self.selector, now)
                     self.update_rotation(now)
+                    self.follow_desk_events(now)
                 except Exception:
                     if now >= next_error_log:
                         log.exception("unexpected error; the session goes on")
@@ -1312,6 +1621,7 @@ class Session:
         finally:
             self.stop_everything()
             self.sensor.end(self.selector)
+            self.events.close(self.selector)
             self.selector.close()
             server.close()
             for path in (self.socket_path, self.tablet_path, self.rotation_path, self.rotation_config_path):

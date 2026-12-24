@@ -30,6 +30,20 @@ hl.layer_rule({
 -- DMS themes Qt programs through qt6ct.
 hl.env("QT_QPA_PLATFORMTHEME", "qt6ct")
 
+-- Every monitor holds its own ten workspaces, by the monitors' positions: the
+-- leftmost 1-10, the next one to its right 11-20, and so on (Super+1 to Super+0
+-- reach those of the focused monitor). hyperde keeps the order and the
+-- workspace rules for it in hyperde/workspaces.lua next to your hyprland.lua;
+-- when the order changes it numbers the workspaces of the monitors that moved
+-- anew (each keeps its place among its monitor's ten) and Hyprland loads its
+-- config again.
+-- An unplugged monitor keeps its place. The file also sets `hyperde`:
+-- hyperde.workspace(output, desk) is the workspace of desk 1-10 of an output,
+-- for rules of yours that follow a monitor whatever its numbers, e.g.
+--   hl.window_rule({ match = { class = "^firefox$" }, workspace = tostring(hyperde.workspace("DP-2", 3) or 3) })
+hyperde = { order = {}, workspace = function() return nil end }
+pcall(require, "hyperde.workspaces")
+
 
 -----------------------
 ---- LOOK AND FEEL ----

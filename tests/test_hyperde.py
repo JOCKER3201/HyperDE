@@ -85,6 +85,23 @@ if args[:1] == ["eval"] and " ".join(args[1:]).startswith("hl.monitor("):
         evals.write(json.dumps(" ".join(args[1:])) + "\n")
     print("ok")
     sys.exit(0)
+# The workspaces per monitor: the monitors as above, the workspaces from
+# workspaces.json; what it is asked to do goes to desk-requests.
+if args == ["-j", "monitors", "all"]:
+    print(json.dumps([
+        {"name": "DP-1", "x": 1920, "y": 0, "disabled": False},
+        {"name": "eDP-1", "x": 0, "y": 0, "disabled": False},
+    ]))
+    sys.exit(0)
+if args == ["-j", "workspaces"]:
+    path = runtime / "workspaces.json"
+    print(path.read_text() if path.exists() else "[]")
+    sys.exit(0)
+if args == ["reload"] or (args[:1] == ["eval"] and " ".join(args[1:]).startswith("pcall(hl.dispatch")):
+    with open(runtime / "desk-requests", "a") as desks:
+        desks.write(json.dumps(args) + "\n")
+    print("ok")
+    sys.exit(0)
 
 
 def run(command):
@@ -369,6 +386,90 @@ class RotationTests(unittest.TestCase):
 
     def test_orientations_map_as_mutter_maps_them(self):
         self.assertEqual(hyperde.ORIENTATION_TRANSFORMS, {"normal": 0, "left-up": 1, "bottom-up": 2, "right-up": 3})
+
+
+class DeskTests(unittest.TestCase):
+    MONITORS = [
+        {"name": "DP-2", "x": 1920, "y": 0},
+        {"name": "HDMI-A-2", "x": 0, "y": 0},
+    ]
+
+    def test_order_by_position(self):
+        self.assertEqual(hyperde.monitor_order([], self.MONITORS), ["HDMI-A-2", "DP-2"])
+        # Moved to the other side, the saved order gives way to the positions.
+        self.assertEqual(hyperde.monitor_order(["DP-2", "HDMI-A-2"], self.MONITORS), ["HDMI-A-2", "DP-2"])
+        # One above the other: the upper one first.
+        stacked = [{"name": "B", "x": 0, "y": 1080}, {"name": "A", "x": 0, "y": 0}]
+        self.assertEqual(hyperde.monitor_order([], stacked), ["A", "B"])
+        # A disabled monitor is not connected.
+        self.assertEqual(hyperde.monitor_order([], self.MONITORS + [{"name": "X", "x": -1920, "y": 0, "disabled": True}]), ["HDMI-A-2", "DP-2"])
+
+    def test_unplugged_monitor_keeps_its_place(self):
+        only_right = [{"name": "DP-2", "x": 0, "y": 0}]
+        self.assertEqual(hyperde.monitor_order(["HDMI-A-2", "DP-2"], only_right), ["HDMI-A-2", "DP-2"])
+        # A new monitor takes a free place in its order; those to its right move on.
+        three = self.MONITORS + [{"name": "NEW", "x": -1920, "y": 0}]
+        self.assertEqual(hyperde.monitor_order(["HDMI-A-2", "DP-2"], three), ["NEW", "HDMI-A-2", "DP-2"])
+        self.assertEqual(hyperde.monitor_order(["HDMI-A-2", "OLD", "DP-2"], three), ["NEW", "OLD", "HDMI-A-2", "DP-2"])
+
+    def test_renumbering(self):
+        workspaces = [
+            {"id": 1, "monitor": "HDMI-A-2"}, {"id": 3, "monitor": "HDMI-A-2"},
+            {"id": 11, "monitor": "DP-2"}, {"id": 12, "monitor": "DP-2"},
+            {"id": -98, "name": "special:magic", "monitor": "DP-2"},
+        ]
+        # Swapped: each monitor's workspaces keep their places among its ten.
+        moves = hyperde.desk_renumbering(["HDMI-A-2", "DP-2"], ["DP-2", "HDMI-A-2"], workspaces)
+        self.assertEqual(sorted(moves), [(1, 11), (3, 13), (11, 1), (12, 2)])
+        self.assertEqual(hyperde.desk_renumbering(["HDMI-A-2", "DP-2"], ["HDMI-A-2", "DP-2"], workspaces), [])
+        # A workspace of another monitor's ten that waits on a monitor stays.
+        visiting = workspaces + [{"id": 21, "monitor": "HDMI-A-2"}]
+        self.assertNotIn(21, [source for source, _ in hyperde.desk_renumbering(["HDMI-A-2", "DP-2", "OLD"], ["HDMI-A-2", "DP-2", "OLD"], visiting)])
+        # A workspace belongs to its number's monitor wherever it stands: DP-2's workspace 11, still waiting on
+        # HDMI-A-2 when DP-2 comes back on the left, goes with DP-2's ten.
+        waiting = [{"id": 1, "monitor": "HDMI-A-2"}, {"id": 11, "monitor": "HDMI-A-2"}]
+        self.assertEqual(sorted(hyperde.desk_renumbering(["HDMI-A-2", "DP-2"], ["DP-2", "HDMI-A-2"], waiting)), [(1, 11), (11, 1)])
+        # A new monitor in the middle: its workspace (21, the first free one Hyprland gave it) takes its first free
+        # number, 11, which DP-2's moving workspaces leave.
+        new = [{"id": 1, "monitor": "HDMI-A-2"}, {"id": 11, "monitor": "DP-2"}, {"id": 21, "monitor": "NEW"}]
+        moves = hyperde.desk_renumbering(["HDMI-A-2", "DP-2"], ["HDMI-A-2", "NEW", "DP-2"], new)
+        self.assertEqual(sorted(moves), [(11, 21), (21, 11)])
+
+    def test_renumbering_lua_goes_through_temporary_numbers(self):
+        lua = hyperde.desk_renumbering_lua([(1, 11), (11, 1)]).splitlines()
+        base = hyperde.DESK_TEMPORARY_BASE
+        self.assertEqual(lua, [
+            f"pcall(hl.dispatch, hl.dsp.workspace.change_id({{ workspace = 1, id = {base + 11} }}))",
+            f"pcall(hl.dispatch, hl.dsp.workspace.change_id({{ workspace = 11, id = {base + 1} }}))",
+            f"pcall(hl.dispatch, hl.dsp.workspace.change_id({{ workspace = {base + 11}, id = 11 }}))",
+            f"pcall(hl.dispatch, hl.dsp.workspace.change_id({{ workspace = {base + 1}, id = 1 }}))",
+        ])
+
+    def test_placements(self):
+        order = ["HDMI-A-2", "DP-2"]
+        workspaces = [{"id": 1, "monitor": "HDMI-A-2"}, {"id": 12, "monitor": "HDMI-A-2"}, {"id": 11, "monitor": "DP-2"}]
+        self.assertEqual(hyperde.desk_placements(order, self.MONITORS, workspaces), [(12, "DP-2")])
+        # While DP-2 is away its workspaces stay where Hyprland put them.
+        self.assertEqual(hyperde.desk_placements(order, [{"name": "HDMI-A-2", "x": 0, "y": 0}], workspaces), [])
+        self.assertEqual(hyperde.desk_placements_lua([(12, "DP-2")]),
+                         'pcall(hl.dispatch, hl.dsp.workspace.move({ workspace = 12, monitor = "DP-2" }))')
+
+    def test_order_file_next_to_hyprlands_config(self):
+        self.assertEqual(hyperde.desk_order_path(pathlib.Path("/c/hyperde/hyprland/hyprland.lua")),
+                         pathlib.Path("/c/hyperde/hyprland/hyperde/workspaces.lua"))
+
+    def test_order_file(self):
+        text = hyperde.desk_order_lua(["HDMI-A-2", "DP-2"])
+        self.assertIn('local order = { "HDMI-A-2", "DP-2" }', text)
+        self.assertIn('hl.workspace_rule({ workspace = "1", monitor = "HDMI-A-2", default = true })', text)
+        self.assertIn('hl.workspace_rule({ workspace = "10", monitor = "HDMI-A-2" })', text)
+        self.assertIn('hl.workspace_rule({ workspace = "11", monitor = "DP-2", default = true })', text)
+        self.assertNotIn('workspace = "21"', text)
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "workspaces.lua"
+            self.assertEqual(hyperde.read_desk_order(path), [])
+            path.write_text(text)
+            self.assertEqual(hyperde.read_desk_order(path), ["HDMI-A-2", "DP-2"])
 
 
 class SettingsTests(unittest.TestCase):
@@ -714,6 +815,38 @@ class SessionTests(unittest.TestCase):
         os.kill(self.fake_hyprland_pid(), signal.SIGTERM)
         self.assertEqual(self.proc.wait(15), 0)
         self.assertFalse(state_path.exists())
+
+    def desk_requests(self):
+        path = self.runtime / "desk-requests"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_workspaces_per_monitor(self):
+        # The order was saved the other way round: eDP-1 now stands left of DP-1, so they trade their tens.
+        # Next to the session's Hyprland config.
+        layout = self.dir / "hyperde" / "workspaces.lua"
+        layout.parent.mkdir(parents=True)
+        layout.write_text(hyperde.desk_order_lua(["DP-1", "eDP-1"]))
+        (self.runtime / "workspaces.json").write_text(json.dumps([
+            {"id": 1, "name": "1", "monitor": "DP-1"}, {"id": 2, "name": "2", "monitor": "DP-1"},
+            {"id": 11, "name": "11", "monitor": "eDP-1"},
+        ]))
+        self.start([])
+        wait_for(lambda: hyperde.read_desk_order(layout) == ["eDP-1", "DP-1"], what="the new order")
+        # The stand-in hyprctl records a request without the instance.
+        wait_for(lambda: ["reload"] in self.desk_requests(), what="the config to be loaded again")
+        renumbering = [request for request in self.desk_requests() if request[:1] == ["eval"]][0][1]
+        base = hyperde.DESK_TEMPORARY_BASE
+        self.assertEqual(renumbering.splitlines(), [
+            f"pcall(hl.dispatch, hl.dsp.workspace.change_id({{ workspace = 1, id = {base + 11} }}))",
+            f"pcall(hl.dispatch, hl.dsp.workspace.change_id({{ workspace = 2, id = {base + 12} }}))",
+            f"pcall(hl.dispatch, hl.dsp.workspace.change_id({{ workspace = 11, id = {base + 1} }}))",
+            f"pcall(hl.dispatch, hl.dsp.workspace.change_id({{ workspace = {base + 11}, id = 11 }}))",
+            f"pcall(hl.dispatch, hl.dsp.workspace.change_id({{ workspace = {base + 12}, id = 12 }}))",
+            f"pcall(hl.dispatch, hl.dsp.workspace.change_id({{ workspace = {base + 1}, id = 1 }}))",
+        ])
+        # Renumbered first, then the config.
+        kinds = [request[0] for request in self.desk_requests()]
+        self.assertLess(kinds.index("eval"), kinds.index("reload"))
 
     def test_rotation_settings(self):
         out, state_path = self.rotation_session('auto_rotate = "always"', 'rotate_output = "DP-1"')
