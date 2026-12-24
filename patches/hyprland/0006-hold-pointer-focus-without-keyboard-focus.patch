@@ -1,0 +1,32 @@
+Hold the pointer on the surface a button went down on, with nothing focused.
+
+While a pointer button is held, Hyprland keeps the pointer's focus on the
+surface the button went down on, so a drag that leaves the surface still
+reaches it and the button comes up on it, as Wayland's implicit grab has it.
+It did so only while some surface had the keyboard focus, a check left from
+the time the held surface was the keyboard focus itself. With nothing focused
+(an empty workspace), the pointer's focus moved on to the surface under it as
+soon as the pointer left the one it went down on, and leaving a surface lets
+go of its buttons: a press on a thin layer surface such as a bar and a drag
+away from it came to the bar as a click where the press was.
+
+Now the focus is held while the surface it is held on is mapped, whatever has
+the keyboard focus.
+
+diff --git a/src/managers/input/InputManager.cpp b/src/managers/input/InputManager.cpp
+--- a/src/managers/input/InputManager.cpp
++++ b/src/managers/input/InputManager.cpp
+@@ -396,9 +396,10 @@ void CInputManager::mouseMoveUnified(uint32_t time, bool refocus, bool mouse, st
+     }
+ 
+     // if we are holding a pointer button,
+-    // and we're not dnd-ing, don't refocus. Keep focus on last surface.
+-    if (!overridePos.has_value() && !PROTO::data->dndActive() && !m_currentlyHeldButtons.empty() && Desktop::focusState()->surface() &&
+-        Desktop::focusState()->surface()->m_mapped && g_pSeatManager->m_state.pointerFocus && !m_hardInput) {
++    // and we're not dnd-ing, don't refocus. Keep focus on last surface
++    // while it is mapped, whether or not anything has keyboard focus.
++    if (!overridePos.has_value() && !PROTO::data->dndActive() && !m_currentlyHeldButtons.empty() && g_pSeatManager->m_state.pointerFocus &&
++        g_pSeatManager->m_state.pointerFocus->m_mapped && !m_hardInput) {
+         foundSurface = g_pSeatManager->m_state.pointerFocus.lock();
+ 
+         // IME popups aren't desktop-like elements

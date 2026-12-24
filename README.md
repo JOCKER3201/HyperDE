@@ -277,6 +277,11 @@ clipboard entries, the seekbar and the keys of the on-screen keyboard
 (`patches/dms/0014`, `patches/dms-plugins/inlineKeyboard/0004`); its other
 elements still open their right-click menu on a long press.
 
+A held mouse button keeps the pointer on the surface it went down on until it
+comes up, also while no window has the keyboard focus
+(`patches/hyprland/0006`). Hyprland itself let the pointer go on to the
+surface under it then, so a drag away from a bar came to the bar as a click.
+
 The desktop shell can also be hyper-shell, Android's system interface as a
 shell of its own (a separate package): `hyperde shell hyper-shell` chooses it
 for the next session, `hyperde shell dms` goes back. The session then runs
