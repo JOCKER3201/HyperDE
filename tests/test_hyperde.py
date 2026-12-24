@@ -548,6 +548,21 @@ class SettingsTests(unittest.TestCase):
         hyperde.restore_hyprland_config(self.root, path)
         self.assertEqual(path.read_text(), "-- mine\n")
 
+    def test_hyper_shells_old_settings_move_once(self):
+        old = self.config_home / "hyper-shell" / "settings.json"
+        old.parent.mkdir(parents=True)
+        old.write_text('{"dark": true}\n')
+        hyperde.prepare_settings(self.root)
+        moved = self.config_home / "hyperde" / "hyper-shell" / "settings.json"
+        self.assertEqual(moved.read_text(), '{"dark": true}\n')
+        self.assertFalse(old.parent.exists())
+        # Its own settings stay; an old file found later is left where it is.
+        old.parent.mkdir()
+        old.write_text("{}\n")
+        hyperde.prepare_settings(self.root)
+        self.assertEqual(moved.read_text(), '{"dark": true}\n')
+        self.assertTrue(old.exists())
+
     def test_a_config_file_kept_elsewhere_is_left_alone(self):
         elsewhere = self.dir / "elsewhere" / "hyprland.lua"
         hyperde.restore_hyprland_config(self.root, elsewhere)

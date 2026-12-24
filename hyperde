@@ -82,6 +82,7 @@ SETTINGS = {
     "hyprland": None,
     "dms": "DMS_CONFIG_DIR",
     "mpvbackground": "MPVBACKGROUND_CONFIG_DIR",
+    "hyper-shell": "HYPER_SHELL_CONFIG_DIR",
 }
 
 # The files DMS writes for Hyprland in <Hyprland's settings>/dms, which
@@ -363,12 +364,33 @@ def prepare_settings(root):
             log.info("created %s from HyperDE's defaults (%d files)", home, copied)
     for name in SETTINGS:
         (home / name).mkdir(parents=True, exist_ok=True)
+    move_old_hyper_shell_settings(home / "hyper-shell")
     (home / "hyprland" / "dms").mkdir(exist_ok=True)
     for name in DMS_HYPRLAND_FILES:
         path = home / "hyprland" / "dms" / f"{name}.lua"
         if not path.exists() and not path.is_symlink():
             path.touch()
     link_base_config(home / "hyprland", config / "hyprland" / "base")
+
+
+def move_old_hyper_shell_settings(directory):
+    """hyper-shell kept its settings in $XDG_CONFIG_HOME/hyper-shell before
+    HyperDE gave it its directory (HYPER_SHELL_CONFIG_DIR): they move into it
+    once, unless it has its own already."""
+    old = xdg_dir("XDG_CONFIG_HOME", ".config") / "hyper-shell"
+    source, target = old / "settings.json", directory / "settings.json"
+    if not source.is_file() or target.exists() or target.is_symlink():
+        return
+    try:
+        os.replace(source, target)
+    except OSError as error:
+        log.warning("cannot move hyper-shell's settings from %s: %s", source, error)
+        return
+    log.info("moved hyper-shell's settings from %s to %s", source, target)
+    try:
+        old.rmdir()
+    except OSError:
+        pass
 
 
 def restore_hyprland_config(root, path):

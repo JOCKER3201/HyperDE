@@ -110,6 +110,7 @@ and mpvbackground first), and sets:
 | `HYPRLAND_CONFIG` | the session's Hyprland config (also passed with `--config`) |
 | `DMS_CONFIG_DIR` | `~/.config/hyperde/dms` (DMS's settings; `patches/dms/0010`) |
 | `MPVBACKGROUND_CONFIG_DIR` | `~/.config/hyperde/mpvbackground` (read by mpvbackground itself) |
+| `HYPER_SHELL_CONFIG_DIR` | `~/.config/hyperde/hyper-shell` (read by hyper-shell itself) |
 | `DMS_SYSTEM_PLUGIN_DIR` | `/usr/lib/hyperde/dms-plugins/share/dms-plugins` (`patches/dms/0009`) |
 | `HYPERDE_ROOT` | `/usr/lib/hyperde` |
 | `HYPERDE_SOCKET` | the session's control socket |
@@ -183,8 +184,11 @@ A report that comes later restarts them.
 ## The components' settings
 
 The components keep their settings in `~/.config/hyperde/<component>/`:
-`hyprland/` (Hyprland's config and the `dms/*.lua` files DMS writes for it),
-`dms/` (DMS's settings, plugins, themes, profiles) and `mpvbackground/`.
+`hyprland/` (Hyprland's config, the `dms/*.lua` files DMS writes for it and
+the workspaces per monitor in `hyperde/workspaces.lua`), `dms/` (DMS's
+settings, plugins, themes, profiles), `mpvbackground/` and `hyper-shell/`
+(hyper-shell's `settings.json`; settings it kept in `~/.config/hyper-shell`
+before move there once).
 
 A session that finds no `~/.config/hyperde` creates it from HyperDE's
 defaults (`config/<component>/skel/` in this repository). It puts the copy
