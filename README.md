@@ -260,7 +260,12 @@ Hyprland watches fingers that go down near the bottom edge
 (`gestures.bottom_swipe_touch`, on in `defaults`, and
 `bottom_swipe_touch_zone`, 32 px; `patches/hyprland/0004`) and takes one from
 the window under it only once it moves up or along the edge, so a tap there
-still reaches the window. It reports the swipe as the `bottomswipe` event, and
+still reaches the window. A touchscreen may see a finger swiped in off its
+bezel only a centimetre or two into the screen, so a finger that comes in
+already moving up quickly (past the touch slop within 30 ms,
+`bottom_swipe_touch_fast_time`) counts from as far as 144 px from the edge
+(`bottom_swipe_touch_fast_zone`, set in `defaults`); one put down there and
+then moved, to scroll, stays with the window. It reports the swipe as the `bottomswipe` event, and
 the gestureNavigation plugin (`dms-plugins/gestureNavigation`) shows it and
 decides as Android's launcher does. In tablet mode a handle marks the edge.
 Its window overview shows one workspace at a time over the area windows get,

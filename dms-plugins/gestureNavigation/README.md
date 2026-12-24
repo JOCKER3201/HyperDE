@@ -61,7 +61,9 @@ page, for key bindings for example.
 The compositor has to watch the bottom edge and report the swipe. HyperDE's
 Hyprland does so with `gestures.bottom_swipe_touch` (and
 `gestures.bottom_swipe_touch_zone`, how close to the edge a swipe starts, 32
-pixels by default), which HyperDE turns on. The events, on Hyprland's event
+pixels by default, and `gestures.bottom_swipe_touch_fast_zone`, how far from
+it a finger already moving up quickly may start, for touchscreens that see a
+finger swiped in off the bezel late), which HyperDE turns on. The events, on Hyprland's event
 socket:
 
     bottomswipe>>begin,MONITOR,TIME,X,Y

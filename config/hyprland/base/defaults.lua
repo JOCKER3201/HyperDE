@@ -136,9 +136,16 @@ hl.config({
 -- gestureNavigation plugin): up opens the app launcher, up and hold the window
 -- overview, along the edge the previous or next window. A tap near the edge
 -- still reaches the window; bottom_swipe_touch_zone sets how near, in px.
+-- Some touchscreens see a finger swiped in off the bezel only a centimetre or
+-- two into the screen: a finger that comes in moving up quickly (past the
+-- touch slop within bottom_swipe_touch_fast_time, 30 ms) may go down as far as
+-- bottom_swipe_touch_fast_zone from the edge (144 px, about 3 cm at common
+-- densities), while one put down there and then moved, to scroll, stays with
+-- the window.
 hl.config({
     gestures = {
         bottom_swipe_touch = true,
+        bottom_swipe_touch_fast_zone = 144,
     },
 })
 

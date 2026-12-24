@@ -18,29 +18,44 @@ the swipe is posted on the event socket instead:
     bottomswipe>>end,TIME,DX,DY           lifted
     bottomswipe>>cancel                   the touch was cancelled
 
+Some touchscreens see a finger swiped in off the bezel only some
+millimetres into the screen, beyond that zone.
+gestures:bottom_swipe_touch_fast_zone (pixels, default 0: none) also takes a
+finger that goes down further up but within that distance of the bottom
+edge, if it comes in moving: it has to have moved past the slop, more up
+than along the edge, within gestures:bottom_swipe_touch_fast_time
+milliseconds (default 30) of going down. A finger put down there and then
+moved, as to scroll, stays with the client.
+
 TIME is the touch event's time in milliseconds, offsets are in logical
 pixels. A finger moving down into the edge, a second finger before the swipe
 started, a locked session and a drag and drop leave the touch to the client.
 What a swipe means is left to whoever listens, such as a desktop shell.
 
 diff --git a/src/config/values/ConfigValues.cpp b/src/config/values/ConfigValues.cpp
-index de08a2a..9fe8818 100644
+index de08a2a..e25e2f2 100644
 --- a/src/config/values/ConfigValues.cpp
 +++ b/src/config/values/ConfigValues.cpp
-@@ -490,6 +490,8 @@ std::vector<SP<IValue>> Values::getConfigValues() {
+@@ -490,6 +490,14 @@ std::vector<SP<IValue>> Values::getConfigValues() {
          MS<Bool>("gestures:workspace_swipe_touch", "enable workspace swiping from the edge of a touchscreen", false),
          MS<Bool>("gestures:workspace_swipe_invert", "invert the direction (touchpad only)", true),
          MS<Bool>("gestures:workspace_swipe_touch_invert", "invert the direction (touchscreen only)", false),
 +        MS<Bool>("gestures:bottom_swipe_touch", "take a swipe from the bottom edge of a touchscreen from the client and report it as the bottomswipe IPC event", false),
 +        MS<Int>("gestures:bottom_swipe_touch_zone", "in px, how close to the bottom edge of a touchscreen a bottom swipe has to start", 32, {.min = 1, .max = 500}),
++        MS<Int>("gestures:bottom_swipe_touch_fast_zone",
++                "in px, how far from the bottom edge of a touchscreen a finger already moving up quickly may go down and still start a bottom swipe, for a touchscreen that sees a "
++                "finger swiped in off its bezel late; 0 for none",
++                0, {.min = 0, .max = 1000}),
++        MS<Int>("gestures:bottom_swipe_touch_fast_time", "in ms, how soon after going down a finger beyond bottom_swipe_touch_zone has to have moved up past the touch slop", 30,
++                {.min = 1, .max = 500}),
          MS<Int>("gestures:workspace_swipe_min_speed_to_force", "minimum speed in px per timepoint to force the change ignoring cancel_ratio.", 30, {.min = 0, .max = 200}),
          MS<Float>("gestures:workspace_swipe_cancel_ratio", "how much the swipe has to proceed in order to commence it.", 0.5, {.min = 0, .max = 1}),
          MS<Bool>("gestures:workspace_swipe_create_new", "whether a swipe right on the last workspace should create a new one.", true),
 diff --git a/src/managers/input/InputManager.hpp b/src/managers/input/InputManager.hpp
-index cad2406..7bb7eb0 100644
+index cad2406..ad9ef79 100644
 --- a/src/managers/input/InputManager.hpp
 +++ b/src/managers/input/InputManager.hpp
-@@ -78,10 +78,22 @@ struct STouchData {
+@@ -78,10 +78,25 @@ struct STouchData {
          Vector2D   origin;
      };
  
@@ -53,6 +68,9 @@ index cad2406..7bb7eb0 100644
 +        PHLMONITORREF monitor;
 +        Vector2D      delta;
 +        bool          started = false;
++        uint32_t      downTimeMs = 0;
++        // Went down beyond bottom_swipe_touch_zone, within bottom_swipe_touch_fast_zone: it swipes only if it moves up fast.
++        bool          fast = false;
 +    };
 +
      std::optional<SWorkspaceSwipe> workspaceSwipe;
@@ -63,11 +81,11 @@ index cad2406..7bb7eb0 100644
  
      WP<SSessionLockSurface>        touchFocusLockSurface;
      PHLWINDOWREF                   touchFocusWindow;
-@@ -290,6 +302,10 @@ class CInputManager {
+@@ -290,6 +305,10 @@ class CInputManager {
      void                startTouchLongPress(SP<ITouch> device, int32_t id, const Vector2D& origin);
      void                onTouchLongPress();
  
-+    void                startTouchBottomSwipe(SP<ITouch> device, int32_t id, const Vector2D& origin, PHLMONITOR monitor);
++    void                startTouchBottomSwipe(SP<ITouch> device, int32_t id, uint32_t timeMs, const Vector2D& origin, PHLMONITOR monitor);
 +    void                moveTouchBottomSwipe(uint32_t timeMs, const Vector2D& normalizedPos);
 +    void                endTouchBottomSwipe(uint32_t timeMs, bool cancelled);
 +
@@ -75,7 +93,7 @@ index cad2406..7bb7eb0 100644
  
      void               applyConfigToKeyboard(SP<IKeyboard>);
 diff --git a/src/managers/input/Touch.cpp b/src/managers/input/Touch.cpp
-index 94f14e2..054f5ec 100644
+index 94f14e2..a214e50 100644
 --- a/src/managers/input/Touch.cpp
 +++ b/src/managers/input/Touch.cpp
 @@ -14,14 +14,20 @@
@@ -118,7 +136,7 @@ index 94f14e2..054f5ec 100644
 -    if (!m_touchData.touchFocusLockSurface && m_touchData.heldTouches.size() == 1)
 +    if (!m_touchData.touchFocusLockSurface && m_touchData.heldTouches.size() == 1) {
          startTouchLongPress(e.device, e.touchID, TOUCH_COORDS);
-+        startTouchBottomSwipe(e.device, e.touchID, TOUCH_COORDS, PMONITOR);
++        startTouchBottomSwipe(e.device, e.touchID, e.timeMs, TOUCH_COORDS, PMONITOR);
 +    }
  }
  
@@ -152,28 +170,39 @@ index 94f14e2..054f5ec 100644
      Event::SCallbackInfo info;
      Event::bus()->m_events.input.touch.motion.emit(e, info);
      if (info.cancelled)
-@@ -347,3 +365,67 @@ void CInputManager::onTouchLongPress() {
+@@ -347,3 +365,86 @@ void CInputManager::onTouchLongPress() {
          g_pSeatManager->sendPointerFrame();
      }
  }
 +
-+void CInputManager::startTouchBottomSwipe(SP<ITouch> device, int32_t id, const Vector2D& origin, PHLMONITOR monitor) {
++void CInputManager::startTouchBottomSwipe(SP<ITouch> device, int32_t id, uint32_t timeMs, const Vector2D& origin, PHLMONITOR monitor) {
 +    static auto PBOTTOMSWIPE = CConfigValue<Config::INTEGER>("gestures:bottom_swipe_touch");
 +    static auto PZONE        = CConfigValue<Config::INTEGER>("gestures:bottom_swipe_touch_zone");
++    static auto PFASTZONE    = CConfigValue<Config::INTEGER>("gestures:bottom_swipe_touch_fast_zone");
 +
 +    m_touchData.bottomSwipe.reset();
-+    if (!*PBOTTOMSWIPE || !monitor || origin.y < monitor->m_position.y + monitor->m_size.y - *PZONE)
++    if (!*PBOTTOMSWIPE || !monitor)
++        return;
++
++    // How far above the bottom edge the finger went down; beyond the zone, within the fast zone, it has to come in moving.
++    const double ABOVE = monitor->m_position.y + monitor->m_size.y - origin.y;
++    const bool   FAST  = ABOVE > *PZONE;
++    if (FAST && ABOVE > *PFASTZONE)
 +        return;
 +
 +    m_touchData.bottomSwipe = STouchData::SBottomSwipe{
-+        .device  = device,
-+        .id      = id,
-+        .origin  = origin,
-+        .monitor = monitor,
++        .device     = device,
++        .id         = id,
++        .origin     = origin,
++        .monitor    = monitor,
++        .downTimeMs = timeMs,
++        .fast       = FAST,
 +    };
 +}
 +
 +void CInputManager::moveTouchBottomSwipe(uint32_t timeMs, const Vector2D& normalizedPos) {
++    static auto PFASTTIME = CConfigValue<Config::INTEGER>("gestures:bottom_swipe_touch_fast_time");
++
 +    auto&      swipe   = *m_touchData.bottomSwipe;
 +    const auto MONITOR = swipe.monitor.lock();
 +    if (!MONITOR) {
@@ -184,11 +213,19 @@ index 94f14e2..054f5ec 100644
 +    swipe.delta = MONITOR->m_position + (normalizedPos * MONITOR->m_size) - swipe.origin;
 +
 +    if (!swipe.started) {
-+        if (swipe.delta.size() <= BOTTOM_SWIPE_SLOP)
++        // A finger from the fast zone has to leave its place at once: one that rests there first was put down, not swiped in.
++        const bool LATE = swipe.fast && sc<int64_t>(sc<uint32_t>(timeMs - swipe.downTimeMs)) > *PFASTTIME;
++        if (swipe.delta.size() <= BOTTOM_SWIPE_SLOP) {
++            if (LATE)
++                m_touchData.bottomSwipe.reset();
 +            return;
++        }
 +
-+        // Down into the edge is no swipe from it, and a locked session or a drag keeps its touch.
-+        if ((swipe.delta.y > 0 && swipe.delta.y >= std::abs(swipe.delta.x)) || g_pSessionLockManager->isSessionLocked() || PROTO::data->dndActive()) {
++        // Down into the edge is no swipe from it, and a locked session or a drag keeps its touch. From the fast zone only a
++        // finger that came in moving up quickly swipes, as one swiped in off the bezel of a touchscreen that sees it late;
++        // one moving along the edge from there, or put down and then moved (to scroll), is left to the client.
++        if ((swipe.delta.y > 0 && swipe.delta.y >= std::abs(swipe.delta.x)) || g_pSessionLockManager->isSessionLocked() || PROTO::data->dndActive() ||
++            (swipe.fast && (LATE || -swipe.delta.y < std::abs(swipe.delta.x)))) {
 +            m_touchData.bottomSwipe.reset();
 +            return;
 +        }
