@@ -31,7 +31,9 @@ the compositor ends.
 The desktop shell is DankMaterialShell, or hyper-shell (Android's interface,
 a package of its own) with `shell = "hyper-shell"` in the settings, which
 `hyperde shell hyper-shell` writes; the next session runs it, and Hyprland's
-config learns which one from $HYPERDE_SHELL.
+config learns which one from $HYPERDE_SHELL. For now hyper-shell's port to
+Rust can run instead (`shell = "hyper-shell-rust"`, from the hyper-shell-rust
+package, which also plays the video wallpaper and the screensaver itself).
 
 Every monitor holds its own ten workspaces, by the monitors' positions: the
 leftmost 1-10, the next one to its right 11-20, and so on. The order goes to
@@ -97,15 +99,21 @@ SHELL_ONLY_VARIABLES = frozenset({"PWD", "OLDPWD", "SHLVL", "_"})
 MAX_REQUEST = 1 << 20
 
 # The desktop shells a session can run: DankMaterialShell, or hyper-shell
-# (Android's interface, a package of its own).
-SHELLS = ("dms", "hyper-shell")
+# (Android's interface, a package of its own), for now also its port to Rust
+# (the hyper-shell-rust package), which can be installed next to it.
+SHELLS = ("dms", "hyper-shell", "hyper-shell-rust")
+
+# The shells that are hyper-shell: the same keys, layer rules and accessibility.
+HYPER_SHELLS = ("hyper-shell", "hyper-shell-rust")
 
 
 def default_services(shell="dms"):
     """The services a session starts when the settings list none: the shell,
     the mpvbackground daemon and what the shell needs."""
-    services = [{"name": "dms", "command": ["dms", "run"]}] if shell == "dms" else [{"name": "hyper-shell", "command": ["hyper-shell"]}]
-    services.append({"name": "mpvbackground", "command": ["mpvbackground-daemon"], "restart_delay": 1})
+    services = [{"name": "dms", "command": ["dms", "run"]}] if shell == "dms" else [{"name": shell, "command": [shell]}]
+    # hyper-shell-rust plays the video wallpaper and the screensaver itself.
+    if shell != "hyper-shell-rust":
+        services.append({"name": "mpvbackground", "command": ["mpvbackground-daemon"], "restart_delay": 1})
     if shell == "dms":
         # DMS's on-screen keyboard (the inlineKeyboard plugin) types through it.
         services.append({"name": "ydotoold", "command": ["ydotoold"]})
@@ -166,6 +174,10 @@ ORIENTATION_TRANSFORMS = {"normal": 0, "left-up": 1, "bottom-up": 2, "right-up":
 # The connector names of built-in panels; rotate_output names another output.
 BUILTIN_OUTPUT_PREFIXES = ("eDP", "LVDS", "DSI")
 
+# hyper-shell lays a screen of this diagonal and less out as a phone's (one
+# window at a time, no frame, LatinIME's keyboard in the frame).
+PHONE_MAX_DIAGONAL = 7
+
 log = logging.getLogger("hyperde")
 
 
@@ -189,6 +201,67 @@ class ServiceSpec:
 
 
 @dataclasses.dataclass
+class DevConfig:
+    """Options for developing and debugging the desktop and its shell, the
+    settings file's [dev] table: none of them applies unless enabled is true."""
+
+    enabled: bool = False
+    # Tablet mode: "auto" follows a convertible's tablet mode switch, "on" and
+    # "off" hold it (`hyperde tablet` still changes it for the session).
+    tablet_mode: str = "auto"
+    # A phone played on a screen, a tablet's above all: hyper-shell lays the
+    # output out as a screen of phone_diagonal inches (HYPER_SHELL_DISPLAYS);
+    # phone_output names it, empty for the first built-in panel.
+    phone: bool = False
+    phone_diagonal: float = 6.5
+    phone_output: str = ""
+    # hyper-shell's developer IPC (HYPER_SHELL_DEV=1: played swipes and fingers,
+    # fake text fields, the keyboard's taps), its overlay of what it knows about
+    # each screen (HYPER_SHELL_DEBUG=1), and its touch layout whatever the
+    # input devices are (HYPER_SHELL_INPUT).
+    shell_dev: bool = False
+    shell_debug: bool = False
+    touch_first: bool = False
+    # HyperDE's own log at the debug level.
+    verbose: bool = False
+
+
+def built_in_panel(hyprctl, env=None):
+    """The name of the first built-in panel Hyprland lists (`hyprctl -j
+    monitors`), which plays the phone when [dev] names no output; empty when
+    there is none or Hyprland does not answer."""
+    try:
+        result = subprocess.run(hyprctl + ["-j", "monitors"], capture_output=True, text=True, timeout=5, check=False, env=env)
+        monitors = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        log.warning("[dev] phone: cannot list the outputs: %s", error)
+        return ""
+    monitor = rotation_output(monitors if isinstance(monitors, list) else [], "")
+    if monitor is None:
+        log.warning("[dev] phone: no built-in panel to play a phone on; phone_output names another output")
+        return ""
+    return monitor.get("name", "")
+
+
+def dev_variables(dev, phone_output=""):
+    """The environment [dev] gives the desktop shell: nothing unless it is
+    enabled; phone_output is the output that plays the phone (the one named,
+    else the built-in panel found), empty when there is none."""
+    if not dev.enabled:
+        return {}
+    env = {}
+    if dev.shell_dev:
+        env["HYPER_SHELL_DEV"] = "1"
+    if dev.shell_debug:
+        env["HYPER_SHELL_DEBUG"] = "1"
+    if dev.touch_first:
+        env["HYPER_SHELL_INPUT"] = json.dumps({"touch": True, "pointer": False, "keyboard": False})
+    if dev.phone and phone_output:
+        env["HYPER_SHELL_DISPLAYS"] = json.dumps({phone_output: {"diagonal": dev.phone_diagonal}})
+    return env
+
+
+@dataclasses.dataclass
 class Config:
     hyprland_config: pathlib.Path
     compositor: list
@@ -206,6 +279,12 @@ class Config:
     # What reports the accelerometer's orientation, as iio-sensor-proxy's
     # monitor-sensor prints it.
     sensor: list = dataclasses.field(default_factory=lambda: ["monitor-sensor", "--accel"])
+    dev: DevConfig = dataclasses.field(default_factory=DevConfig)
+    # Settings found where they used to be (logged once the session runs).
+    moved: list = dataclasses.field(default_factory=list)
+    # The settings file these came from, read again for [dev] whenever a
+    # service starts.
+    path: pathlib.Path = None
 
 
 def xdg_dir(variable, fallback):
@@ -431,7 +510,7 @@ def load_config(path=None):
     if path.exists():
         try:
             data = tomllib.loads(path.read_text(encoding="utf-8"))
-        except (OSError, tomllib.TOMLDecodeError) as error:
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as error:
             raise ConfigError(f"{path}: {error}") from error
 
     hyprland_config = _require(data, "hyprland_config", str, str(path))
@@ -476,16 +555,52 @@ def load_config(path=None):
         if value < 0:
             raise ConfigError(f"{path}: '{key}' must not be negative")
         timeouts[key] = float(value)
-    tablet_mode = _require(data, "tablet_mode", str, str(path), "auto")
-    if tablet_mode not in TABLET_MODES:
-        raise ConfigError(f"{path}: 'tablet_mode' must be one of {', '.join(TABLET_MODES)}")
+    dev = load_dev(data, path)
+    # Tablet mode is held from [dev]; an older file's top-level tablet_mode is
+    # still read, and named in the log.
+    moved = []
+    tablet_mode = "auto"
+    if "tablet_mode" in data:
+        tablet_mode = _require(data, "tablet_mode", str, str(path), "auto")
+        if tablet_mode not in TABLET_MODES:
+            raise ConfigError(f"{path}: 'tablet_mode' must be one of {', '.join(TABLET_MODES)}")
+        moved.append("tablet_mode")
+    if dev.enabled:
+        tablet_mode = dev.tablet_mode
     auto_rotate = _require(data, "auto_rotate", str, str(path), "tablet")
     if auto_rotate not in AUTO_ROTATE_MODES:
         raise ConfigError(f"{path}: 'auto_rotate' must be one of {', '.join(AUTO_ROTATE_MODES)}")
     rotate_output = _require(data, "rotate_output", str, str(path), "")
     sensor = _command(data.get("sensor", ["monitor-sensor", "--accel"]), f"{path}: sensor")
     return Config(hyprland_config=hyprland_config, compositor=compositor, hyprctl=hyprctl, services=services, tablet_mode=tablet_mode, shell=shell,
-                  auto_rotate=auto_rotate, rotate_output=rotate_output, sensor=sensor, **timeouts)
+                  auto_rotate=auto_rotate, rotate_output=rotate_output, sensor=sensor, dev=dev, moved=moved, path=path, **timeouts)
+
+
+def load_dev(data, path):
+    """The [dev] table of the settings (DevConfig)."""
+    table = data.get("dev", {})
+    where = f"{path}: [dev]"
+    if not isinstance(table, dict):
+        raise ConfigError(f"{path}: 'dev' must be a table ([dev])")
+    known = {field.name for field in dataclasses.fields(DevConfig)}
+    unknown = sorted(set(table) - known)
+    if unknown:
+        raise ConfigError(f"{where}: unknown option {', '.join(repr(name) for name in unknown)}")
+    dev = DevConfig()
+    for key in ("enabled", "phone", "shell_dev", "shell_debug", "touch_first", "verbose"):
+        if key in table:
+            if not isinstance(table[key], bool):
+                raise ConfigError(f"{where}: '{key}' must be true or false")
+            setattr(dev, key, table[key])
+    dev.tablet_mode = _require(table, "tablet_mode", str, where, "auto")
+    if dev.tablet_mode not in TABLET_MODES:
+        raise ConfigError(f"{where}: 'tablet_mode' must be one of {', '.join(TABLET_MODES)}")
+    diagonal = _require(table, "phone_diagonal", (int, float), where, 6.5)
+    if isinstance(diagonal, bool) or not 0 < diagonal <= PHONE_MAX_DIAGONAL:
+        raise ConfigError(f"{where}: 'phone_diagonal' must be a size in inches above 0 and at most {PHONE_MAX_DIAGONAL}")
+    dev.phone_diagonal = float(diagonal)
+    dev.phone_output = _require(table, "phone_output", str, where, "")
+    return dev
 
 
 def set_shell(path, shell):
@@ -1123,7 +1238,7 @@ class Session:
         env["HYPERDE_ROTATION_CONFIG"] = str(self.rotation_config_path)
         # Which desktop shell runs, for Hyprland's config (its keys) and the shell.
         env["HYPERDE_SHELL"] = self.config.shell
-        if self.config.shell == "hyper-shell":
+        if self.config.shell in HYPER_SHELLS:
             for name, value in ACCESSIBILITY_VARIABLES.items():
                 env.setdefault(name, value)
         env.setdefault("XDG_CURRENT_DESKTOP", "Hyprland")
@@ -1149,7 +1264,35 @@ class Session:
         env["HYPERDE_TABLET_MODE_FILE"] = str(self.tablet_path)
         env["HYPERDE_ROTATION_FILE"] = str(self.rotation_path)
         env["HYPERDE_SHELL"] = self.config.shell
+        dev = self.current_dev()
+        env.update(dev_variables(dev, self.phone_output(dev)))
         return env
+
+    def current_dev(self):
+        """[dev] as the settings file has it now, so that the shell's options
+        apply with a restart of the shell (SUPER+SHIFT+B) and need no new
+        login; tablet_mode and verbose stay as the session started. The
+        session's own table when the file cannot be read."""
+        if self.config.path is None:
+            return self.config.dev
+        try:
+            dev = load_config(self.config.path).dev
+        except ConfigError as error:
+            log.warning("[dev] stays as the session started: %s", error)
+            return self.config.dev
+        if dev != self.config.dev:
+            log.info("developer options read anew: %s", json.dumps(dataclasses.asdict(dev)))
+        return dev
+
+    # The output [dev] plays a phone on: the one it names, else the first
+    # built-in panel Hyprland has; "" for none (or with no phone wanted).
+    def phone_output(self, dev=None):
+        dev = dev or self.config.dev
+        if not (dev.enabled and dev.phone):
+            return ""
+        if dev.phone_output:
+            return dev.phone_output
+        return built_in_panel(self.config.hyprctl + ["--instance", self.instance.signature], self.base_env())
 
     def tablet_state(self):
         active = self.tablet_mode == "on" or (self.tablet_mode == "auto" and self.tablet_switch)
@@ -1671,12 +1814,16 @@ def run_session(args):
     state_dir.mkdir(parents=True, exist_ok=True)
     rotate_logs(state_dir, ["hyperde", "hyprland"] + [spec.name for spec in config.services])
     logging.basicConfig(
-        level=logging.INFO,
+        level=logging.DEBUG if config.dev.enabled and config.dev.verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
         handlers=[logging.FileHandler(state_dir / "hyperde.log"), logging.StreamHandler(sys.stderr)],
     )
     root = install_root()
     log.info("HyperDE %s, components in %s, Hyprland config %s", VERSION, root, config.hyprland_config)
+    for name in config.moved:
+        log.warning("%s at the top of the settings file moved to [dev] (with enabled = true); it is still read from there", name)
+    if config.dev.enabled:
+        log.info("developer options: %s", json.dumps(dataclasses.asdict(config.dev)))
     for name, version in components(root):
         log.info("component %s %s", name, version)
     if not (root / "hyprland" / "bin").is_dir():
@@ -1806,6 +1953,36 @@ def run_shell(args):
     return 0
 
 
+def run_dev(args):
+    """Print what a session takes from the settings file: the [dev] table, the
+    tablet mode it holds (an older file's top-level tablet_mode included) and
+    the environment the desktop shell gets. The output playing a phone is
+    looked up in the running Hyprland when [dev] names none."""
+    config = load_config(args.config)
+    dev = config.dev
+    phone_output = ""
+    in_hyprland = bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"))
+    if dev.enabled and dev.phone:
+        phone_output = dev.phone_output
+        if not phone_output and in_hyprland:
+            phone_output = built_in_panel(config.hyprctl)
+    report = {
+        "dev": dataclasses.asdict(dev),
+        "tablet_mode": config.tablet_mode,
+        "shell_environment": dev_variables(dev, phone_output),
+    }
+    print(json.dumps(report, indent=2))
+    for name in config.moved:
+        print(f"hyperde: {name} at the top of the settings file moved to [dev] (with enabled = true); it is still read from there")
+    if not dev.enabled:
+        print("hyperde: [dev] enabled is false: none of its options applies")
+    elif dev.phone and not phone_output and in_hyprland:
+        print("hyperde: [dev] phone: no output plays a phone; phone_output names one")
+    elif dev.phone and not phone_output:
+        print("hyperde: [dev] phone: the session plays the phone on the first built-in panel it finds (outside Hyprland none is looked up here)")
+    return 0
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="hyperde",
@@ -1838,7 +2015,8 @@ def main(argv=None):
     )
     rotation.add_argument("--socket", help="control socket (default: $HYPERDE_SOCKET)")
     shell = commands.add_parser("shell", help="show the desktop shell, or choose the one the next session runs")
-    shell.add_argument("name", nargs="?", choices=SHELLS, help="dms (DankMaterialShell) or hyper-shell; without it, show the current one")
+    shell.add_argument("name", nargs="?", choices=SHELLS, help="dms (DankMaterialShell), hyper-shell, or hyper-shell-rust (its port to Rust, for now); without it, show the current one")
+    commands.add_parser("dev", help="show what the developer options ([dev]) give a session: the table, the tablet mode and the shell's environment")
     report = commands.add_parser("report-env", help="hand the session Hyprland's environment (Hyprland runs it when the session asks)")
     report.add_argument("--socket", help="control socket (default: $HYPERDE_SOCKET)")
     args = parser.parse_args(argv)
@@ -1853,6 +2031,8 @@ def main(argv=None):
             return run_shell(args)
         if args.command == "report-env":
             return run_report_env(args)
+        if args.command == "dev":
+            return run_dev(args)
         return run_session(args)
     except ConfigError as error:
         print(f"hyperde: {error}", file=sys.stderr)

@@ -13,9 +13,15 @@ Quickshell.Wayland gains two types:
   text input anew.
 - VirtualKeyboard (zwp_virtual_keyboard_v1) types any text and named keys by
   uploading keymaps of its own, as wtype does, which also reaches X11 clients
-  on Xwayland. Typed characters take keycodes in random order and leave the
-  keymap, which the compositor hands to every client, 200 ms after the last
-  key.
+  on Xwayland. Named keys (F1 to F12 among them) keep the keycodes of their
+  keys on a PC keyboard, so that clients reading keycodes see the key it is
+  (Chromium drops a key on keycode 8, evdev 0). Text and named keys can be
+  typed with Shift, Control, Alt and Super held: the modifiers go in the
+  modifiers request around the keys, and never-pressed modifier keys give the
+  keymap the mapping clients read them with; a shortcut's characters take
+  their keys on a US keyboard, for clients that match shortcuts by key. Typed
+  characters take the other keycodes in random order and leave the keymap,
+  which the compositor hands to every client, 200 ms after the last key.
 
 The new module Quickshell.Services.AtSpi has AccessibleFocus. It follows the
 keyboard focus over the AT-SPI accessibility bus with plain QtDBus calls and
@@ -1871,7 +1877,7 @@ diff -ruN a/src/wayland/input_method/input_method.hpp b/src/wayland/input_method
 diff -ruN a/src/wayland/input_method/keymap.cpp b/src/wayland/input_method/keymap.cpp
 --- /dev/null
 +++ b/src/wayland/input_method/keymap.cpp
-@@ -0,0 +1,203 @@
+@@ -0,0 +1,389 @@
 +#include "keymap.hpp"
 +#include <array>
 +
@@ -1886,35 +1892,156 @@ diff -ruN a/src/wayland/input_method/keymap.cpp b/src/wayland/input_method/keyma
 +
 +namespace {
 +
-+// The named keys, as xkb keysym names, on keycodes MIN_KEYCODE and up in this order.
-+constexpr std::array NAMED_KEYS = {
-+    "Return",
-+    "KP_Enter",
-+    "BackSpace",
-+    "Delete",
-+    "Tab",
-+    "ISO_Left_Tab",
-+    "Escape",
-+    "space",
-+    "Left",
-+    "Right",
-+    "Up",
-+    "Down",
-+    "Home",
-+    "End",
-+    "Page_Up",
-+    "Page_Down",
-+    "Insert",
++// XKB keycodes are the kernel's evdev key codes (linux/input-event-codes.h) plus 8.
++constexpr quint32 EVDEV_OFFSET = 8;
++
++struct NamedKey {
++	const char* name;
++	quint32 keycode;
 +};
 +
-+// A Num_Lock key after the named keys, never pressed. Xwayland compiles the keymap the compositor
-+// forwards with xkbcomp and refuses it when the result lacks the virtual modifier or the
-+// compatibility section, keeping its default keymap, so X11 clients would read our keycodes as the
-+// keys of a US keyboard. The key gives the keymap a modifier mapping and an interpretation that
-+// libxkbcommon keeps when it passes the keymap on (it drops interpretations no key uses).
-+constexpr quint32 NUM_LOCK_KEYCODE = Keymap::MIN_KEYCODE + NAMED_KEYS.size();
++// The named keys, as xkb keysym names, each on the keycode of its key on a PC keyboard. Clients that
++// tell keys apart by keycode then see the key it is: Chromium takes a key's DOM code from the evdev
++// code through a fixed table, keeping the keysym only for the key's meaning, and drops a key whose
++// code is not in the table (Return on keycode 8, evdev 0, never reached a page). ISO_Left_Tab, which
++// a PC keyboard types as Shift+Tab, has no key of its own: it takes the keycode of F24, which every
++// client knows and keyboards in common use do not have.
++constexpr std::array NAMED_KEYS = {
++    NamedKey {"Return", 28 + EVDEV_OFFSET},        // KEY_ENTER
++    NamedKey {"KP_Enter", 96 + EVDEV_OFFSET},      // KEY_KPENTER
++    NamedKey {"BackSpace", 14 + EVDEV_OFFSET},     // KEY_BACKSPACE
++    NamedKey {"Delete", 111 + EVDEV_OFFSET},       // KEY_DELETE
++    NamedKey {"Tab", 15 + EVDEV_OFFSET},           // KEY_TAB
++    NamedKey {"ISO_Left_Tab", 194 + EVDEV_OFFSET}, // KEY_F24
++    NamedKey {"Escape", 1 + EVDEV_OFFSET},         // KEY_ESC
++    NamedKey {"space", 57 + EVDEV_OFFSET},         // KEY_SPACE
++    NamedKey {"Left", 105 + EVDEV_OFFSET},         // KEY_LEFT
++    NamedKey {"Right", 106 + EVDEV_OFFSET},        // KEY_RIGHT
++    NamedKey {"Up", 103 + EVDEV_OFFSET},           // KEY_UP
++    NamedKey {"Down", 108 + EVDEV_OFFSET},         // KEY_DOWN
++    NamedKey {"Home", 102 + EVDEV_OFFSET},         // KEY_HOME
++    NamedKey {"End", 107 + EVDEV_OFFSET},          // KEY_END
++    NamedKey {"Page_Up", 104 + EVDEV_OFFSET},      // KEY_PAGEUP
++    NamedKey {"Page_Down", 109 + EVDEV_OFFSET},    // KEY_PAGEDOWN
++    NamedKey {"Insert", 110 + EVDEV_OFFSET},       // KEY_INSERT
++    NamedKey {"F1", 59 + EVDEV_OFFSET},            // KEY_F1
++    NamedKey {"F2", 60 + EVDEV_OFFSET},            // KEY_F2
++    NamedKey {"F3", 61 + EVDEV_OFFSET},            // KEY_F3
++    NamedKey {"F4", 62 + EVDEV_OFFSET},            // KEY_F4
++    NamedKey {"F5", 63 + EVDEV_OFFSET},            // KEY_F5
++    NamedKey {"F6", 64 + EVDEV_OFFSET},            // KEY_F6
++    NamedKey {"F7", 65 + EVDEV_OFFSET},            // KEY_F7
++    NamedKey {"F8", 66 + EVDEV_OFFSET},            // KEY_F8
++    NamedKey {"F9", 67 + EVDEV_OFFSET},            // KEY_F9
++    NamedKey {"F10", 68 + EVDEV_OFFSET},           // KEY_F10
++    NamedKey {"F11", 87 + EVDEV_OFFSET},           // KEY_F11
++    NamedKey {"F12", 88 + EVDEV_OFFSET},           // KEY_F12
++};
 +
-+constexpr quint32 FIRST_CODE_POINT_KEYCODE = NUM_LOCK_KEYCODE + 1;
++struct ModifierKey {
++	const char* name;            // as callers name the modifier
++	const char* keysym;          // the key's keysym
++	quint32 keycode;             // its key's keycode on a PC keyboard
++	const char* realModifier;    // the real modifier it sets
++	const char* virtualModifier; // the virtual modifier bound to it, or nullptr
++	quint32 mask;                // the real modifier's bit in the modifiers request
++};
++
++// The modifiers, each with a key on the keycode of its key on a PC keyboard that is never pressed:
++// the modifiers go in the modifiers request around the keys they hold (VirtualKeyboard), and these
++// keys only give the keymap the modifier mapping clients read the modifiers with, Alt and Super being
++// the virtual modifiers of Mod1 and Mod4 as in xkeyboard-config's keymaps. The masks are the real
++// modifiers' bits, which come first in every keymap's modifier list: Shift, Lock, Control, Mod1 to
++// Mod5.
++constexpr std::array MODIFIER_KEYS = {
++    ModifierKey {"Shift", "Shift_L", 42 + EVDEV_OFFSET, "Shift", nullptr, 1U << 0},       // KEY_LEFTSHIFT
++    ModifierKey {"Control", "Control_L", 29 + EVDEV_OFFSET, "Control", nullptr, 1U << 2}, // KEY_LEFTCTRL
++    ModifierKey {"Alt", "Alt_L", 56 + EVDEV_OFFSET, "Mod1", "Alt", 1U << 3},              // KEY_LEFTALT
++    ModifierKey {"Super", "Super_L", 125 + EVDEV_OFFSET, "Mod4", "Super", 1U << 6},       // KEY_LEFTMETA
++};
++
++// A Num_Lock key on Num Lock's keycode (KEY_NUMLOCK), never pressed. Xwayland compiles the keymap
++// the compositor forwards with xkbcomp and refuses it when the result lacks the virtual modifier or
++// the compatibility section, keeping its default keymap, so X11 clients would read our keycodes as
++// the keys of a US keyboard. The key gives the keymap a modifier mapping and an interpretation that
++// libxkbcommon keeps when it passes the keymap on (it drops interpretations no key uses).
++constexpr quint32 NUM_LOCK_KEYCODE = 69 + EVDEV_OFFSET;
++
++// Keycode 8 is evdev 0 (KEY_RESERVED), the code of no key, which Chromium drops: no code point
++// takes it.
++constexpr quint32 RESERVED_KEYCODE = Keymap::MIN_KEYCODE;
++
++// Whether a keycode is kept from the code points: a named key's, a modifier key's, Num_Lock's or the
++// reserved one.
++constexpr bool isFixedKeycode(quint32 keycode) {
++	if (keycode == NUM_LOCK_KEYCODE || keycode == RESERVED_KEYCODE) return true;
++	for (const auto& key: NAMED_KEYS) {
++		if (key.keycode == keycode) return true;
++	}
++	for (const auto& key: MODIFIER_KEYS) {
++		if (key.keycode == keycode) return true;
++	}
++	return false;
++}
++
++// The fixed keycodes, in one list for the check below.
++constexpr std::array<quint32, NAMED_KEYS.size() + MODIFIER_KEYS.size() + 1> fixedKeycodes() {
++	std::array<quint32, NAMED_KEYS.size() + MODIFIER_KEYS.size() + 1> all {};
++	std::size_t n = 0;
++	for (const auto& key: NAMED_KEYS) all.at(n++) = key.keycode;
++	for (const auto& key: MODIFIER_KEYS) all.at(n++) = key.keycode;
++	all.at(n) = NUM_LOCK_KEYCODE;
++	return all;
++}
++
++constexpr bool fixedKeycodesValid() {
++	auto all = fixedKeycodes();
++	for (std::size_t i = 0; i < all.size(); i++) {
++		if (all.at(i) <= RESERVED_KEYCODE || all.at(i) > Keymap::MAX_KEYCODE) return false;
++		for (std::size_t j = i + 1; j < all.size(); j++) {
++			if (all.at(j) == all.at(i)) return false;
++		}
++	}
++	return true;
++}
++
++static_assert(fixedKeycodesValid(), "the fixed keys need distinct keycodes in range");
++
++struct UsKey {
++	char32_t codePoint;
++	quint32 keycode;
++};
++
++// The keys of a US keyboard's letters, digits and punctuation, for the characters of a shortcut
++// (chordKeycode): clients that match shortcuts by key rather than by character (Chromium's DOM code,
++// Electron apps such as VS Code by default) see Ctrl+C on the key of C. Capitals share the key.
++constexpr std::array US_KEYS = {
++    UsKey {U'1', 2 + EVDEV_OFFSET},   UsKey {U'2', 3 + EVDEV_OFFSET},   UsKey {U'3', 4 + EVDEV_OFFSET},
++    UsKey {U'4', 5 + EVDEV_OFFSET},   UsKey {U'5', 6 + EVDEV_OFFSET},   UsKey {U'6', 7 + EVDEV_OFFSET},
++    UsKey {U'7', 8 + EVDEV_OFFSET},   UsKey {U'8', 9 + EVDEV_OFFSET},   UsKey {U'9', 10 + EVDEV_OFFSET},
++    UsKey {U'0', 11 + EVDEV_OFFSET},  UsKey {U'-', 12 + EVDEV_OFFSET},  UsKey {U'=', 13 + EVDEV_OFFSET},
++    UsKey {U'q', 16 + EVDEV_OFFSET},  UsKey {U'w', 17 + EVDEV_OFFSET},  UsKey {U'e', 18 + EVDEV_OFFSET},
++    UsKey {U'r', 19 + EVDEV_OFFSET},  UsKey {U't', 20 + EVDEV_OFFSET},  UsKey {U'y', 21 + EVDEV_OFFSET},
++    UsKey {U'u', 22 + EVDEV_OFFSET},  UsKey {U'i', 23 + EVDEV_OFFSET},  UsKey {U'o', 24 + EVDEV_OFFSET},
++    UsKey {U'p', 25 + EVDEV_OFFSET},  UsKey {U'[', 26 + EVDEV_OFFSET},  UsKey {U']', 27 + EVDEV_OFFSET},
++    UsKey {U'a', 30 + EVDEV_OFFSET},  UsKey {U's', 31 + EVDEV_OFFSET},  UsKey {U'd', 32 + EVDEV_OFFSET},
++    UsKey {U'f', 33 + EVDEV_OFFSET},  UsKey {U'g', 34 + EVDEV_OFFSET},  UsKey {U'h', 35 + EVDEV_OFFSET},
++    UsKey {U'j', 36 + EVDEV_OFFSET},  UsKey {U'k', 37 + EVDEV_OFFSET},  UsKey {U'l', 38 + EVDEV_OFFSET},
++    UsKey {U';', 39 + EVDEV_OFFSET},  UsKey {U'\'', 40 + EVDEV_OFFSET}, UsKey {U'`', 41 + EVDEV_OFFSET},
++    UsKey {U'\\', 43 + EVDEV_OFFSET}, UsKey {U'z', 44 + EVDEV_OFFSET},  UsKey {U'x', 45 + EVDEV_OFFSET},
++    UsKey {U'c', 46 + EVDEV_OFFSET},  UsKey {U'v', 47 + EVDEV_OFFSET},  UsKey {U'b', 48 + EVDEV_OFFSET},
++    UsKey {U'n', 49 + EVDEV_OFFSET},  UsKey {U'm', 50 + EVDEV_OFFSET},  UsKey {U',', 51 + EVDEV_OFFSET},
++    UsKey {U'.', 52 + EVDEV_OFFSET},  UsKey {U'/', 53 + EVDEV_OFFSET},
++};
++
++// The US key of a character, a capital's by its small letter; 0 when it has none.
++constexpr quint32 usKeycode(char32_t codePoint) {
++	auto lower = codePoint >= U'A' && codePoint <= U'Z' ? codePoint - U'A' + U'a' : codePoint;
++	for (const auto& key: US_KEYS) {
++		if (key.codePoint == lower) return key.keycode;
++	}
++	return 0;
++}
 +
 +// Characters typed with a named key rather than a keysym of their own.
 +QString namedKeyFor(char32_t codePoint) {
@@ -1930,12 +2057,16 @@ diff -ruN a/src/wayland/input_method/keymap.cpp b/src/wayland/input_method/keyma
 +} // namespace
 +
 +Keymap::Keymap() {
-+	for (const auto* name: NAMED_KEYS) {
-+		this->symbols.append(QString::fromLatin1(name));
++	this->symbols.resize(MAX_KEYCODE - MIN_KEYCODE + 1);
++	for (const auto& key: NAMED_KEYS) {
++		this->symbols[key.keycode - MIN_KEYCODE] = QString::fromLatin1(key.name);
 +	}
 +
-+	this->symbols.append(QStringLiteral("Num_Lock"));
-+	this->symbols.resize(MAX_KEYCODE - MIN_KEYCODE + 1);
++	for (const auto& key: MODIFIER_KEYS) {
++		this->symbols[key.keycode - MIN_KEYCODE] = QString::fromLatin1(key.keysym);
++	}
++
++	this->symbols[NUM_LOCK_KEYCODE - MIN_KEYCODE] = QStringLiteral("Num_Lock");
 +
 +	this->resetCodePoints();
 +	this->dirty = true;
@@ -1943,10 +2074,37 @@ diff -ruN a/src/wayland/input_method/keymap.cpp b/src/wayland/input_method/keyma
 +
 +QStringList Keymap::keyNames() {
 +	QStringList names;
-+	for (const auto* name: NAMED_KEYS) {
-+		names.append(QString::fromLatin1(name));
++	for (const auto& key: NAMED_KEYS) {
++		names.append(QString::fromLatin1(key.name));
 +	}
 +	return names;
++}
++
++QStringList Keymap::modifierNames() {
++	QStringList names;
++	for (const auto& key: MODIFIER_KEYS) {
++		names.append(QString::fromLatin1(key.name));
++	}
++	return names;
++}
++
++quint32 Keymap::modifierMask(const QStringList& names, QString* unknown) {
++	quint32 mask = 0;
++	for (const auto& name: names) {
++		bool found = false;
++		for (const auto& key: MODIFIER_KEYS) {
++			if (name == QLatin1String(key.name)) {
++				mask |= key.mask;
++				found = true;
++				break;
++			}
++		}
++		if (!found) {
++			if (unknown != nullptr) *unknown = name;
++			return 0;
++		}
++	}
++	return mask;
 +}
 +
 +QString Keymap::keysymName(char32_t codePoint) {
@@ -1966,8 +2124,8 @@ diff -ruN a/src/wayland/input_method/keymap.cpp b/src/wayland/input_method/keyma
 +}
 +
 +quint32 Keymap::namedKeycode(const QString& name) const {
-+	for (qsizetype i = 0; i < static_cast<qsizetype>(NAMED_KEYS.size()); i++) {
-+		if (name == QLatin1String(NAMED_KEYS.at(i))) return MIN_KEYCODE + static_cast<quint32>(i);
++	for (const auto& key: NAMED_KEYS) {
++		if (name == QLatin1String(key.name)) return key.keycode;
 +	}
 +
 +	return 0;
@@ -2011,6 +2169,27 @@ diff -ruN a/src/wayland/input_method/keymap.cpp b/src/wayland/input_method/keyma
 +	return keycode;
 +}
 +
++quint32 Keymap::chordKeycode(char32_t codePoint) {
++	auto named = namedKeyFor(codePoint);
++	if (!named.isEmpty()) return this->namedKeycode(named);
++
++	auto it = this->codePoints.constFind(codePoint);
++	if (it != this->codePoints.constEnd()) return it.value();
++
++	// Its US key when that is free; else any free key, as for text.
++	auto keycode = usKeycode(codePoint);
++	auto symbol = keysymName(codePoint);
++	auto free = keycode != 0 ? this->freeKeycodes.indexOf(keycode) : -1;
++	if (symbol.isEmpty() || free < 0) return this->codePointKeycode(codePoint);
++
++	this->freeKeycodes.swapItemsAt(free, this->freeKeycodes.size() - 1);
++	this->freeKeycodes.removeLast();
++	this->codePoints.insert(codePoint, keycode);
++	this->symbols[keycode - MIN_KEYCODE] = symbol;
++	this->dirty = true;
++	return keycode;
++}
++
 +void Keymap::resetCodePoints() {
 +	if (!this->codePoints.isEmpty()) {
 +		for (auto keycode: this->codePoints) {
@@ -2021,8 +2200,8 @@ diff -ruN a/src/wayland/input_method/keymap.cpp b/src/wayland/input_method/keyma
 +	}
 +
 +	this->freeKeycodes.clear();
-+	for (auto keycode = FIRST_CODE_POINT_KEYCODE; keycode <= MAX_KEYCODE; keycode++) {
-+		this->freeKeycodes.append(keycode);
++	for (auto keycode = MIN_KEYCODE; keycode <= MAX_KEYCODE; keycode++) {
++		if (!isFixedKeycode(keycode)) this->freeKeycodes.append(keycode);
 +	}
 +}
 +
@@ -2049,12 +2228,21 @@ diff -ruN a/src/wayland/input_method/keymap.cpp b/src/wayland/input_method/keyma
 +	out += "indicator 3 = \"Scroll Lock\";\n";
 +	out += "};\n";
 +	out += "xkb_types \"(unnamed)\" {\n";
-+	out += "virtual_modifiers NumLock;\n";
++	out += "virtual_modifiers NumLock,Alt,Super;\n";
 +	out += "type \"ONE_LEVEL\" { modifiers = none; level_name[Level1] = \"Any\"; };\n";
 +	out += "};\n";
 +	out += "xkb_compatibility \"(unnamed)\" {\n";
++	// Declared again here: xkbcomp, which Xwayland runs, knows a virtual modifier only in the
++	// sections that declare it.
++	out += "virtual_modifiers NumLock,Alt,Super;\n";
 +	out += "interpret Num_Lock { virtualModifier = NumLock; action = LockMods(modifiers = NumLock); "
 +	       "};\n";
++	for (const auto& key: MODIFIER_KEYS) {
++		out += QByteArray("interpret ") + key.keysym + " { ";
++		if (key.virtualModifier != nullptr)
++			out += QByteArray("virtualModifier = ") + key.virtualModifier + "; ";
++		out += QByteArray("action = SetMods(modifiers = ") + key.realModifier + "); };\n";
++	}
 +	out += "indicator \"Caps Lock\" { modifiers = Lock; };\n";
 +	out += "indicator \"Num Lock\" { modifiers = NumLock; };\n";
 +	out += "indicator \"Scroll Lock\" { modifiers = Mod3; };\n";
@@ -2067,6 +2255,10 @@ diff -ruN a/src/wayland/input_method/keymap.cpp b/src/wayland/input_method/keyma
 +		     + " ] };\n";
 +	}
 +	out += "modifier_map Mod2 { <K" + numLock + "> };\n";
++	for (const auto& key: MODIFIER_KEYS) {
++		out += QByteArray("modifier_map ") + key.realModifier + " { <K"
++		     + QByteArray::number(key.keycode) + "> };\n";
++	}
 +	out += "};\n";
 +	out += "};\n";
 +
@@ -2078,7 +2270,7 @@ diff -ruN a/src/wayland/input_method/keymap.cpp b/src/wayland/input_method/keyma
 diff -ruN a/src/wayland/input_method/keymap.hpp b/src/wayland/input_method/keymap.hpp
 --- /dev/null
 +++ b/src/wayland/input_method/keymap.hpp
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,70 @@
 +#pragma once
 +
 +#include <qbytearray.h>
@@ -2092,11 +2284,11 @@ diff -ruN a/src/wayland/input_method/keymap.hpp b/src/wayland/input_method/keyma
 +
 +/// The keymap of a virtual keyboard, built as wtype builds its own: every key it types is one
 +/// keycode with one keysym and one level, so any text can be typed without modifiers. The named
-+/// keys keep fixed keycodes from 8 on, then an unused Num_Lock key Xwayland needs (keymap.cpp); the
-+/// code points of the text take the remaining keycodes (230), each a free one picked at random, so
-+/// the keymap, which the compositor hands to every client, does not tell the order the characters
-+/// were typed in. The table starts over when it is full, and VirtualKeyboard empties it once the
-+/// keys are typed.
++/// keys keep the keycodes of their keys on a PC keyboard, as do the modifier keys and a Num_Lock key
++/// Xwayland needs, all never pressed (keymap.cpp); the code points of the text take the remaining
++/// keycodes but 8, the code of no key (213), each a free one picked at random, so the keymap, which
++/// the compositor hands to every client, does not tell the order the characters were typed in. The
++/// table starts over when it is full, and VirtualKeyboard empties it once the keys are typed.
 +class Keymap {
 +public:
 +	static constexpr quint32 MIN_KEYCODE = 8;
@@ -2109,6 +2301,9 @@ diff -ruN a/src/wayland/input_method/keymap.hpp b/src/wayland/input_method/keyma
 +	/// The keycode of a code point, adding it to the table when needed; 0 when the table is full or
 +	/// the code point cannot be typed (control characters other than newline and tab).
 +	quint32 codePointKeycode(char32_t codePoint);
++	/// The keycode of a code point typed as part of a shortcut: the key a US keyboard has for it
++	/// when that is free (a capital's by its small letter), else as codePointKeycode().
++	quint32 chordKeycode(char32_t codePoint);
 +	/// The keycode of a code point already in the table (or of its named key), 0 when it is not
 +	/// there.
 +	[[nodiscard]] quint32 keycodeOf(char32_t codePoint) const;
@@ -2129,6 +2324,11 @@ diff -ruN a/src/wayland/input_method/keymap.hpp b/src/wayland/input_method/keyma
 +	QByteArray text();
 +
 +	[[nodiscard]] static QStringList keyNames();
++	/// The modifiers keys can be typed with: Shift, Control, Alt, Super.
++	[[nodiscard]] static QStringList modifierNames();
++	/// The bits of the modifiers named (see modifierNames()) for the modifiers request; 0 and the
++	/// first unknown name in unknown when one is not a modifier.
++	[[nodiscard]] static quint32 modifierMask(const QStringList& names, QString* unknown = nullptr);
 +	/// The keysym name of a code point, or an empty string for control characters other than newline
 +	/// and tab.
 +	[[nodiscard]] static QString keysymName(char32_t codePoint);
@@ -2589,7 +2789,7 @@ diff -ruN a/src/wayland/input_method/virtual-keyboard-unstable-v1.xml b/src/wayl
 diff -ruN a/src/wayland/input_method/virtual_keyboard.cpp b/src/wayland/input_method/virtual_keyboard.cpp
 --- /dev/null
 +++ b/src/wayland/input_method/virtual_keyboard.cpp
-@@ -0,0 +1,313 @@
+@@ -0,0 +1,358 @@
 +#include "virtual_keyboard.hpp"
 +#include <cerrno>
 +#include <cstdlib>
@@ -2713,6 +2913,8 @@ diff -ruN a/src/wayland/input_method/virtual_keyboard.cpp b/src/wayland/input_me
 +
 +QStringList VirtualKeyboard::keyNames() { return impl::Keymap::keyNames(); }
 +
++QStringList VirtualKeyboard::modifierNames() { return impl::Keymap::modifierNames(); }
++
 +bool VirtualKeyboard::ensureKeyboard(const char* request) {
 +	if (this->handle != nullptr) return true;
 +
@@ -2767,7 +2969,20 @@ diff -ruN a/src/wayland/input_method/virtual_keyboard.cpp b/src/wayland/input_me
 +	if (integration != nullptr) wl_display_flush(integration->display()->wl_display());
 +}
 +
-+bool VirtualKeyboard::type(const QString& text) {
++bool VirtualKeyboard::type(const QString& text) { return this->queueText(text, 0); }
++
++bool VirtualKeyboard::typeWithModifiers(const QString& text, const QStringList& modifiers) {
++	QString unknown;
++	auto mask = impl::Keymap::modifierMask(modifiers, &unknown);
++	if (!unknown.isEmpty()) {
++		qCWarning(logVirtualKeyboard) << "Ignoring typeWithModifiers with unknown modifier" << unknown
++		                              << "- known modifiers:" << modifierNames().join(QStringLiteral(", "));
++		return false;
++	}
++	return this->queueText(text, mask);
++}
++
++bool VirtualKeyboard::queueText(const QString& text, quint32 modifiers) {
 +	QList<char32_t> codePoints;
 +	for (auto codePoint: text.toUcs4()) {
 +		if (impl::Keymap::keysymName(codePoint).isEmpty()) {
@@ -2779,9 +2994,13 @@ diff -ruN a/src/wayland/input_method/virtual_keyboard.cpp b/src/wayland/input_me
 +
 +	if (codePoints.isEmpty() || !this->ensureKeyboard("type")) return false;
 +
-+	this->queue.append(
-+	    PendingInput {.codePoints = codePoints, .keycode = 0, .press = false, .release = false}
-+	);
++	this->queue.append(PendingInput {
++	    .codePoints = codePoints,
++	    .keycode = 0,
++	    .press = false,
++	    .release = false,
++	    .modifiers = modifiers
++	});
 +	this->drain();
 +	return true;
 +}
@@ -2790,7 +3009,8 @@ diff -ruN a/src/wayland/input_method/virtual_keyboard.cpp b/src/wayland/input_me
 +    const QString& name,
 +    bool press,
 +    bool release,
-+    const char* request
++    const char* request,
++    quint32 modifiers
 +) {
 +	auto keycode = this->keymap.namedKeycode(name);
 +	if (keycode == 0) {
@@ -2801,11 +3021,19 @@ diff -ruN a/src/wayland/input_method/virtual_keyboard.cpp b/src/wayland/input_me
 +
 +	if (!this->ensureKeyboard(request)) return false;
 +
-+	this->queue.append(
-+	    PendingInput {.codePoints = {}, .keycode = keycode, .press = press, .release = release}
-+	);
++	this->queue.append(PendingInput {
++	    .codePoints = {},
++	    .keycode = keycode,
++	    .press = press,
++	    .release = release,
++	    .modifiers = modifiers
++	});
 +	this->drain();
 +	return true;
++}
++
++void VirtualKeyboard::setModifiers(quint32 modifiers) {
++	this->handle->modifiers(modifiers, 0, 0, 0);
 +}
 +
 +void VirtualKeyboard::drain() {
@@ -2817,8 +3045,10 @@ diff -ruN a/src/wayland/input_method/virtual_keyboard.cpp b/src/wayland/input_me
 +
 +		if (input.keycode != 0) {
 +			if (this->keymap.isDirty() && !this->uploadKeymap()) break;
++			if (input.modifiers != 0) this->setModifiers(input.modifiers);
 +			if (input.press) this->sendKey(input.keycode, true);
 +			if (input.release) this->sendKey(input.keycode, false);
++			if (input.modifiers != 0) this->setModifiers(0);
 +			this->queue.removeFirst();
 +			continue;
 +		}
@@ -2827,12 +3057,15 @@ diff -ruN a/src/wayland/input_method/virtual_keyboard.cpp b/src/wayland/input_me
 +		// them.
 +		for (auto codePoint: input.codePoints) {
 +			if (!this->keymap.canMap(codePoint)) break;
-+			this->keymap.codePointKeycode(codePoint);
++			// A shortcut's characters on their US keys (Keymap::chordKeycode); text at random.
++			if (input.modifiers != 0) this->keymap.chordKeycode(codePoint);
++			else this->keymap.codePointKeycode(codePoint);
 +		}
 +
 +		if (this->keymap.isDirty() && !this->uploadKeymap()) break;
 +
 +		qsizetype typed = 0;
++		if (input.modifiers != 0) this->setModifiers(input.modifiers);
 +		for (auto codePoint: input.codePoints) {
 +			auto keycode = this->keymap.keycodeOf(codePoint);
 +			if (keycode == 0) break;
@@ -2840,6 +3073,7 @@ diff -ruN a/src/wayland/input_method/virtual_keyboard.cpp b/src/wayland/input_me
 +			this->sendKey(keycode, false);
 +			typed++;
 +		}
++		if (input.modifiers != 0) this->setModifiers(0);
 +
 +		if (typed < input.codePoints.size()) {
 +			// The table is full. The rest needs keycodes taken by characters just typed, and X11 clients
@@ -2894,6 +3128,17 @@ diff -ruN a/src/wayland/input_method/virtual_keyboard.cpp b/src/wayland/input_me
 +	return this->sendNamedKey(name, true, true, "key");
 +}
 +
++bool VirtualKeyboard::keyWithModifiers(const QString& name, const QStringList& modifiers) {
++	QString unknown;
++	auto mask = impl::Keymap::modifierMask(modifiers, &unknown);
++	if (!unknown.isEmpty()) {
++		qCWarning(logVirtualKeyboard) << "Ignoring keyWithModifiers with unknown modifier" << unknown
++		                              << "- known modifiers:" << modifierNames().join(QStringLiteral(", "));
++		return false;
++	}
++	return this->sendNamedKey(name, true, true, "keyWithModifiers", mask);
++}
++
 +bool VirtualKeyboard::keyPress(const QString& name) {
 +	return this->sendNamedKey(name, true, false, "keyPress");
 +}
@@ -2906,7 +3151,7 @@ diff -ruN a/src/wayland/input_method/virtual_keyboard.cpp b/src/wayland/input_me
 diff -ruN a/src/wayland/input_method/virtual_keyboard.hpp b/src/wayland/input_method/virtual_keyboard.hpp
 --- /dev/null
 +++ b/src/wayland/input_method/virtual_keyboard.hpp
-@@ -0,0 +1,130 @@
+@@ -0,0 +1,155 @@
 +#pragma once
 +
 +#include <qlist.h>
@@ -2944,7 +3189,13 @@ diff -ruN a/src/wayland/input_method/virtual_keyboard.hpp b/src/wayland/input_me
 +/// ```qml
 +/// VirtualKeyboard.type("zażółć gęślą jaźń\n")
 +/// VirtualKeyboard.key("BackSpace")
++/// VirtualKeyboard.typeWithModifiers("c", ["Control"])
++/// VirtualKeyboard.keyWithModifiers("Left", ["Shift"])
 +/// ```
++///
++/// Modifiers go in the protocol's modifiers request, set right before the keys they hold and cleared
++/// right after: no modifier key is pressed, so a modifier alone never reaches the compositor's key
++/// bindings as a press and release of its own.
 +///
 +/// > [!NOTE] The virtual keyboard requires the compositor support the
 +/// > [virtual-keyboard-unstable-v1] protocol.
@@ -2970,12 +3221,19 @@ diff -ruN a/src/wayland/input_method/virtual_keyboard.hpp b/src/wayland/input_me
 +	/// Types every character of text, each with one key press and release. Newlines press Return and
 +	/// tabs Tab; other control characters are skipped. Returns false when there is nothing to type.
 +	///
-+	/// A text of more than 230 different characters is typed in parts: the keymap has room for 230 at
++	/// A text of more than 213 different characters is typed in parts: the keymap has room for 213 at
 +	/// a time, and the part after a full keymap follows 200 ms later, once clients have read the keys
 +	/// before it.
 +	Q_INVOKABLE bool type(const QString& text);
++	/// Types every character of text as @@type() does, with the modifiers held (see
++	/// @@modifierNames()): `typeWithModifiers("c", ["Control"])` is Ctrl+C. Returns false when there
++	/// is nothing to type or a modifier is unknown.
++	Q_INVOKABLE bool typeWithModifiers(const QString& text, const QStringList& modifiers);
 +	/// Presses and releases one named key (see @@keyNames()). Returns false for an unknown name.
 +	Q_INVOKABLE bool key(const QString& name);
++	/// Presses and releases one named key with the modifiers held: `keyWithModifiers("Left",
++	/// ["Shift"])` selects a character. Returns false for an unknown key or modifier.
++	Q_INVOKABLE bool keyWithModifiers(const QString& name, const QStringList& modifiers);
 +	/// Presses one named key and holds it; @@keyRelease() must follow.
 +	Q_INVOKABLE bool keyPress(const QString& name);
 +	/// Releases a named key pressed with @@keyPress().
@@ -2990,8 +3248,10 @@ diff -ruN a/src/wayland/input_method/virtual_keyboard.hpp b/src/wayland/input_me
 +	Q_INVOKABLE void resetKeymap();
 +	/// The named keys, as xkb keysym names: `Return`, `KP_Enter`, `BackSpace`, `Delete`, `Tab`,
 +	/// `ISO_Left_Tab` (Shift+Tab), `Escape`, `space`, `Left`, `Right`, `Up`, `Down`, `Home`, `End`,
-+	/// `Page_Up`, `Page_Down`, `Insert`.
++	/// `Page_Up`, `Page_Down`, `Insert`, `F1` to `F12`.
 +	[[nodiscard]] Q_INVOKABLE static QStringList keyNames();
++	/// The modifiers keys can be typed with: `Shift`, `Control`, `Alt`, `Super`.
++	[[nodiscard]] Q_INVOKABLE static QStringList modifierNames();
 +
 +	[[nodiscard]] QBindable<bool> bindableAvailable() const { return &this->bAvailable; }
 +	[[nodiscard]] QBindable<QString> bindableUnavailableReason() const {
@@ -3013,12 +3273,22 @@ diff -ruN a/src/wayland/input_method/virtual_keyboard.hpp b/src/wayland/input_me
 +		quint32 keycode = 0;
 +		bool press = false;
 +		bool release = false;
++		// The real modifiers' bits held around the keys, 0 for none.
++		quint32 modifiers = 0;
 +	};
 +
 +	void drain();
 +	bool ensureKeyboard(const char* request);
 +	bool uploadKeymap();
-+	bool sendNamedKey(const QString& name, bool press, bool release, const char* request);
++	bool sendNamedKey(
++	    const QString& name,
++	    bool press,
++	    bool release,
++	    const char* request,
++	    quint32 modifiers = 0
++	);
++	bool queueText(const QString& text, quint32 modifiers);
++	void setModifiers(quint32 modifiers);
 +	void sendKey(quint32 keycode, bool pressed);
 +	void flush();
 +

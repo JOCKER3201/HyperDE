@@ -7,7 +7,9 @@
 # The desktop shell: "dms" (DankMaterialShell, the default) or "hyper-shell"
 # (Android's interface, from the hyper-shell package). `hyperde shell
 # hyper-shell` writes it here; the next session runs it, and Hyprland's config
-# gives it Android's keys.
+# gives it Android's keys. For now also "hyper-shell-rust" (its port to Rust,
+# from the hyper-shell-rust package; it plays the video wallpaper and the
+# screensaver itself, so mpvbackground does not start).
 # shell = "dms"
 
 # Hyprland's config file for the HyperDE session. It is passed to Hyprland
@@ -22,10 +24,6 @@
 
 # How long a service gets to end after SIGTERM before it is killed (seconds).
 # stop_timeout = 5
-
-# Tablet mode of the desktop: "auto" follows a convertible's tablet mode
-# switch, "on" and "off" hold it (`hyperde tablet` changes it for the session).
-# tablet_mode = "auto"
 
 # Automatic rotation of the built-in panel with the accelerometer: "tablet"
 # only in tablet mode, "always", or "off"; `hyperde rotation on|off` is the
@@ -65,3 +63,30 @@ command = ["ydotoold"]
 # [[service]]
 # name = "idle"
 # command = ["swayidle", "-w"]
+
+# Developer options, for trying and debugging the desktop and its shell: none
+# of them applies unless enabled is true. `hyperde dev` shows what a session
+# gets. The shell's options apply with a restart of hyper-shell
+# (SUPER+SHIFT+B); tablet_mode and verbose at the next login.
+# [dev]
+# enabled = true
+# Tablet mode: "auto" follows a convertible's tablet mode switch, "on" and
+# "off" hold it (`hyperde tablet` still changes it for the session).
+# tablet_mode = "on"
+# A phone played on a tablet: hyper-shell lays the output out as a screen of
+# phone_diagonal inches (at most 7: one window at a time, no frame, the phone's
+# on-screen keyboard), on phone_output or, empty, the first built-in panel.
+# Turned upright, a 10-inch tablet shows a phone about one and a half times as
+# large.
+# phone = true
+# phone_diagonal = 6.5
+# phone_output = ""
+# hyper-shell's developer IPC (played swipes and fingers, fake text fields,
+# the keyboard's taps: HYPER_SHELL_DEV=1), its overlay of what it knows about
+# each screen (HYPER_SHELL_DEBUG=1), and its touch layout whatever the input
+# devices are (HYPER_SHELL_INPUT).
+# shell_dev = true
+# shell_debug = true
+# touch_first = true
+# HyperDE's own log at the debug level.
+# verbose = true

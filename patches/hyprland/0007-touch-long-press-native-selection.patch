@@ -1,0 +1,119 @@
+Leave a resting finger to programs that answer it themselves.
+
+A finger resting on a touchscreen turns into a right click
+(input:touchdevice:long_press_right_click, patches/hyprland/0001), which
+cancels the touch of whatever program is under it. Programs built on Chromium
+(Chrome, Brave, Electron, CEF) or Gecko (Firefox, Thunderbird) answer a long
+press themselves, as Android's apps do: they select the word under the finger,
+with handles and a menu to copy it, or open their own context menu. The right
+click came first, half a second into the press, so text could not be selected
+that way.
+
+With input:touchdevice:long_press_native_selection (on by default) the long
+press leaves such a program the touch. The program is known by a file of its
+engine that it maps: Chromium's chrome_100_percent.pak resources or Gecko's
+libxul.so. The process of an X11 window is the window's own, not Xwayland's.
+Every other program still gets the right click.
+
+diff --git a/src/config/values/ConfigValues.cpp b/src/config/values/ConfigValues.cpp
+index e25e2f2..fdd2445 100644
+--- a/src/config/values/ConfigValues.cpp
++++ b/src/config/values/ConfigValues.cpp
+@@ -433,6 +433,8 @@ std::vector<SP<IValue>> Values::getConfigValues() {
+         MS<Bool>("input:touchdevice:enabled", "Whether input is enabled for touch devices.", true, {.refresh = Supplementary::REFRESH_INPUT_DEVICES}),
+         MS<Bool>("input:touchdevice:long_press_right_click", "A single finger held still on a touch device right-clicks where it rests.", false),
+         MS<Int>("input:touchdevice:long_press_time", "How long, in ms, the finger has to rest for long_press_right_click.", 500, {.min = 100, .max = 5000}),
++        MS<Bool>("input:touchdevice:long_press_native_selection",
++                 "long_press_right_click leaves a resting finger to programs built on Chromium or Gecko, which select the word under it or open their own menu.", true),
+ 
+         /*
+          * input:virtualkeyboard:
+diff --git a/src/managers/input/Touch.cpp b/src/managers/input/Touch.cpp
+index 665f2bb..578f7ed 100644
+--- a/src/managers/input/Touch.cpp
++++ b/src/managers/input/Touch.cpp
+@@ -11,6 +11,7 @@
+ #include "../../event/EventBus.hpp"
+ #include "../SeatManager.hpp"
+ #include "../../protocols/core/DataDevice.hpp"
++#include "../../protocols/core/Compositor.hpp"
+ #include "../../pointer/PointerManager.hpp"
+ #include "../../helpers/time/Time.hpp"
+ #include "../eventLoop/EventLoopManager.hpp"
+@@ -19,11 +20,56 @@
+ #include "UnifiedWorkspaceSwipeGesture.hpp"
+ 
+ #include <format>
++#include <fstream>
++#include <string>
++#include <string_view>
+ #include <linux/input-event-codes.h>
+ 
+ // How far, in logical pixels, a resting finger may wander before it counts as moving and no long press comes of it.
+ static constexpr double LONG_PRESS_SLOP = 10;
+ 
++// The process behind the surface a finger touches. The surface of an X11 window belongs to Xwayland, so a window's process
++// comes from the window.
++static pid_t touchedProcess(const STouchData& touch) {
++    if (const auto WINDOW = touch.touchFocusWindow.lock())
++        return WINDOW->backend().pid();
++
++    pid_t pid = -1;
++    if (const auto SURFACE = touch.touchFocusSurface.lock(); SURFACE && SURFACE->client())
++        wl_client_get_credentials(SURFACE->client(), &pid, nullptr, nullptr);
++
++    return pid;
++}
++
++// Whether a program answers a resting finger itself, as Android's apps do: one built on Chromium (Chrome, Brave, Electron,
++// CEF) or on Gecko (Firefox, Thunderbird) selects the word under it, with handles and a menu to copy it, or opens its own
++// context menu. Such a program maps a file of its engine: Chromium the chrome_100_percent.pak of its resources, Gecko
++// libxul.so.
++static bool answersLongPress(pid_t pid) {
++    if (pid <= 0)
++        return false;
++
++    static constexpr std::string_view DELETED = " (deleted)";
++
++    std::ifstream maps(std::format("/proc/{}/maps", pid));
++    for (std::string line; std::getline(maps, line);) {
++        std::string_view path = line;
++        // A file replaced on disk since the program mapped it, as by an update of the program, still counts.
++        if (path.ends_with(DELETED))
++            path.remove_suffix(DELETED.size());
++
++        const auto SLASH = path.rfind('/');
++        if (SLASH == std::string_view::npos)
++            continue;
++
++        const auto NAME = path.substr(SLASH + 1);
++        if (NAME == "chrome_100_percent.pak" || NAME == "libxul.so")
++            return true;
++    }
++
++    return false;
++}
++
+ // How far, in logical pixels, a finger from the bottom edge moves before the swipe takes it from the client: Android's
+ // touch slop, 8 dp.
+ static constexpr double BOTTOM_SWIPE_SLOP = 8;
+@@ -340,6 +386,8 @@ void CInputManager::cancelTouchLongPress() {
+ }
+ 
+ void CInputManager::onTouchLongPress() {
++    static auto PNATIVESELECTION = CConfigValue<Config::INTEGER>("input:touchdevice:long_press_native_selection");
++
+     if (!m_touchData.longPress)
+         return;
+ 
+@@ -349,6 +397,10 @@ void CInputManager::onTouchLongPress() {
+     if (PRESS.device.expired() || m_touchData.touchFocusSurface.expired() || g_pSessionLockManager->isSessionLocked() || PROTO::data->dndActive())
+         return;
+ 
++    // A program that answers a resting finger itself keeps the touch, so that it can select the text under the finger.
++    if (*PNATIVESELECTION && answersLongPress(touchedProcess(m_touchData)))
++        return;
++
+     // The finger has become a right click, so it can no longer start a swipe from the bottom edge.
+     if (m_touchData.bottomSwipe && m_touchData.bottomSwipe->device == PRESS.device && m_touchData.bottomSwipe->id == PRESS.id)
+         m_touchData.bottomSwipe.reset();

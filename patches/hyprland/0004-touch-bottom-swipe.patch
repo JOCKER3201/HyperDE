@@ -27,6 +27,12 @@ than along the edge, within gestures:bottom_swipe_touch_fast_time
 milliseconds (default 30) of going down. A finger put down there and then
 moved, as to scroll, stays with the client.
 
+A finger that goes down in the zone never becomes the long press's right click
+(input:touchdevice:long_press_right_click), as nothing in Android's gesture
+area does: one that rests before it swipes would otherwise right-click the
+window below and swipe as well. A finger from the fast zone that rests until
+it right-clicks is no longer watched for a swipe.
+
 TIME is the touch event's time in milliseconds, offsets are in logical
 pixels. A finger moving down into the edge, a second finger before the swipe
 started, a locked session and a drag and drop leave the touch to the client.
@@ -93,7 +99,7 @@ index cad2406..ad9ef79 100644
  
      void               applyConfigToKeyboard(SP<IKeyboard>);
 diff --git a/src/managers/input/Touch.cpp b/src/managers/input/Touch.cpp
-index 94f14e2..a214e50 100644
+index 94f14e2..665f2bb 100644
 --- a/src/managers/input/Touch.cpp
 +++ b/src/managers/input/Touch.cpp
 @@ -14,14 +14,20 @@
@@ -129,19 +135,23 @@ index 94f14e2..a214e50 100644
  
      // Keep every suppressed finger consumed through its up or hardware cancel, even if the swipe is cancelled internally.
      if (m_touchData.workspaceSwipe || !m_touchData.consumedTouches.empty() || g_pUnifiedWorkspaceSwipe->isGestureInProgress()) {
-@@ -168,8 +176,10 @@ void CInputManager::onTouchDown(ITouch::SDownEvent e) {
+@@ -168,8 +176,13 @@ void CInputManager::onTouchDown(ITouch::SDownEvent e) {
  
      g_pSeatManager->sendTouchDown(m_touchData.touchFocusSurface.lock(), e.timeMs, e.touchID, local);
  
 -    if (!m_touchData.touchFocusLockSurface && m_touchData.heldTouches.size() == 1)
+-        startTouchLongPress(e.device, e.touchID, TOUCH_COORDS);
 +    if (!m_touchData.touchFocusLockSurface && m_touchData.heldTouches.size() == 1) {
-         startTouchLongPress(e.device, e.touchID, TOUCH_COORDS);
 +        startTouchBottomSwipe(e.device, e.touchID, e.timeMs, TOUCH_COORDS, PMONITOR);
++        // A finger in the bottom zone either swipes or taps, as in Android's gesture area: one that rests there before it
++        // swipes must not right-click the window below as well.
++        if (!m_touchData.bottomSwipe || m_touchData.bottomSwipe->fast)
++            startTouchLongPress(e.device, e.touchID, TOUCH_COORDS);
 +    }
  }
  
  void CInputManager::onTouchUp(ITouch::SUpEvent e, SP<ITouch> device) {
-@@ -178,6 +188,8 @@ void CInputManager::onTouchUp(ITouch::SUpEvent e, SP<ITouch> device) {
+@@ -178,6 +191,8 @@ void CInputManager::onTouchUp(ITouch::SUpEvent e, SP<ITouch> device) {
      std::erase_if(m_touchData.heldTouches, [&e, &device](const auto& touch) { return touch.device == device && touch.id == e.touchID; });
      if (m_touchData.longPress && m_touchData.longPress->device == device && m_touchData.longPress->id == e.touchID)
          cancelTouchLongPress();
@@ -150,7 +160,7 @@ index 94f14e2..a214e50 100644
  
      Event::SCallbackInfo info;
      Event::bus()->m_events.input.touch.up.emit(e, info);
-@@ -210,6 +222,8 @@ void CInputManager::onTouchCancel(ITouch::SCancelEvent e, SP<ITouch> device) {
+@@ -210,6 +225,8 @@ void CInputManager::onTouchCancel(ITouch::SCancelEvent e, SP<ITouch> device) {
      std::erase_if(m_touchData.heldTouches, [&e, &device](const auto& touch) { return touch.device == device && touch.id == e.touchID; });
      if (m_touchData.longPress && m_touchData.longPress->device == device && m_touchData.longPress->id == e.touchID)
          cancelTouchLongPress();
@@ -159,7 +169,7 @@ index 94f14e2..a214e50 100644
  
      // Aquamarine forwards libinput's seat slot for cancel, so this terminates one contact, just like up.
      std::erase_if(m_touchData.consumedTouches, [&e, &device](const auto& touch) { return touch.device == device && touch.id == e.touchID; });
-@@ -239,6 +253,10 @@ void CInputManager::onTouchMove(ITouch::SMotionEvent e, SP<ITouch> device) {
+@@ -239,6 +256,10 @@ void CInputManager::onTouchMove(ITouch::SMotionEvent e, SP<ITouch> device) {
          m_touchData.lastTouchPos.distance(m_touchData.longPress->origin) > LONG_PRESS_SLOP)
          cancelTouchLongPress();
  
@@ -170,7 +180,18 @@ index 94f14e2..a214e50 100644
      Event::SCallbackInfo info;
      Event::bus()->m_events.input.touch.motion.emit(e, info);
      if (info.cancelled)
-@@ -347,3 +365,86 @@ void CInputManager::onTouchLongPress() {
+@@ -328,6 +349,10 @@ void CInputManager::onTouchLongPress() {
+     if (PRESS.device.expired() || m_touchData.touchFocusSurface.expired() || g_pSessionLockManager->isSessionLocked() || PROTO::data->dndActive())
+         return;
+ 
++    // The finger has become a right click, so it can no longer start a swipe from the bottom edge.
++    if (m_touchData.bottomSwipe && m_touchData.bottomSwipe->device == PRESS.device && m_touchData.bottomSwipe->id == PRESS.id)
++        m_touchData.bottomSwipe.reset();
++
+     // The client must see neither a tap nor a drag when the finger lifts: its touch sequence ends here, and the rest of the
+     // finger's events go nowhere.
+     g_pSeatManager->sendTouchCancel();
+@@ -347,3 +372,86 @@ void CInputManager::onTouchLongPress() {
          g_pSeatManager->sendPointerFrame();
      }
  }

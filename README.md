@@ -269,7 +269,13 @@ Rules with fixed numbers of your own come after `defaults` and win.
 HyperDE's Hyprland can turn a finger resting on a touchscreen into a right
 click (`patches/hyprland/0001`, options `input.touchdevice.long_press_right_click`
 and `long_press_time`, off and 500 ms in Hyprland itself); `defaults` turns it
-on. A program whose element holds a touch of its own keeps it from becoming a
+on. Programs built on Chromium (Chrome, Brave, Electron, CEF) or Gecko
+(Firefox, Thunderbird) keep the finger, as they answer a long press themselves
+the way Android's apps do: they select the word under it, with handles and a
+menu to copy it, or open their own menu (`patches/hyprland/0007`, option
+`input.touchdevice.long_press_native_selection`, on in Hyprland itself; such a
+program is known by a file of its engine it maps). A program whose element
+holds a touch of its own keeps it from becoming a
 right-click with the dispatcher `hl.dsp.cancel_long_press()`
 (`patches/hyprland/0003`). DMS does so for its holds: the power buttons that
 confirm with a hold, control center tiles, edited grids, dock folders,
@@ -286,11 +292,20 @@ The desktop shell can also be hyper-shell, Android's system interface as a
 shell of its own (a separate package): `hyperde shell hyper-shell` chooses it
 for the next session, `hyperde shell dms` goes back. The session then runs
 `hyper-shell` instead of DMS, ydotoold stays off, accessibility is on (see
-"Accessibility for hyper-shell's keyboard"), Hyprland lets a restarted
-shell take the session lock back, and Android's keys call hyper-shell: Super
-alone or Super+Space for all apps, Super+Tab for recent apps, Super+N for the
-notifications, Super+L to lock, Super+B and Super+Shift+B to toggle and restart
-it (`config/hyprland/base/finish.lua`, from `$HYPERDE_SHELL`).
+"Accessibility for hyper-shell's keyboard"), Hyprland lets a restarted shell
+take the session lock back, layer rules keep the desktop and the frame
+hyper-shell raises over the windows (home, all apps, the shade) under its other
+overlays, and Android's keys call hyper-shell: Super alone or Super+Space for
+all apps, Super+Tab for recent apps, Super+N for the notifications, Super+L to
+lock, Super+B and Super+Shift+B to toggle and restart it
+(`config/hyprland/base/finish.lua`, from `$HYPERDE_SHELL`).
+
+For now hyper-shell's port to Rust is a third choice, from the
+hyper-shell-rust package, which installs next to hyper-shell:
+`hyperde shell hyper-shell-rust`. Its session is hyper-shell's (the same keys,
+layer rules and accessibility, calling `hyper-shell-rust` instead), except
+that mpvbackground does not start: the Rust shell plays the video wallpaper
+and the screensaver itself.
 
 A finger swiping from the bottom edge navigates like Android's gesture
 navigation: up opens the window overview (released from 10 px above the edge
@@ -300,7 +315,8 @@ Hyprland watches fingers that go down near the bottom edge
 (`gestures.bottom_swipe_touch`, on in `defaults`, and
 `bottom_swipe_touch_zone`, 32 px; `patches/hyprland/0004`) and takes one from
 the window under it only once it moves up or along the edge, so a tap there
-still reaches the window. A touchscreen may see a finger swiped in off its
+still reaches the window; a finger resting there never right-clicks it, so a
+pause before the swipe does no harm. A touchscreen may see a finger swiped in off its
 bezel only a centimetre or two into the screen, so a finger that comes in
 already moving up quickly (past the touch slop within 30 ms,
 `bottom_swipe_touch_fast_time`) counts from as far as 144 px from the edge
@@ -323,13 +339,14 @@ another workspace or a new one.
   in `$HYPRLAND_CONFIG`.
 - `env_timeout`, `stop_timeout`: how long to wait for the environment report
   and for a service to end.
-- `tablet_mode`: `auto` (default) follows a convertible's tablet mode switch,
-  `on` and `off` hold tablet mode.
 - `auto_rotate`: `tablet` (default) turns the built-in panel with the
   accelerometer in tablet mode only, `always` also out of it, `off` never (see
   "Automatic rotation"); `rotate_output` names the output to turn (default:
   the first built-in panel, `eDP-*`, `LVDS-*` or `DSI-*`), `sensor` the program
   that reports the accelerometer (default `monitor-sensor --accel`).
+- `[dev]`: the developer options (see "Developer options"), among them
+  `tablet_mode`, which an older file may still have at the top (it is read
+  there and named in the log).
 - `[[service]]` tables: `name`, `command`, the restart limits and `optional`
   (a service whose program is not installed is left out instead of failing).
 
@@ -365,6 +382,10 @@ hyperde tablet on            # hold tablet mode on (off: hold it off)
 hyperde tablet auto          # follow the switch again
 ```
 
+To hold it from the start of every session, `[dev]` with `enabled = true` and
+`tablet_mode = "on"` (or `"off"`) in the settings file (see "Developer
+options").
+
 DMS's on-screen keyboard (inlineKeyboard, `patches/dms-plugins/inlineKeyboard/0001`)
 shows its bar button only in tablet mode and closes when tablet mode ends.
 Docked on DMS's frame, the keyboard becomes part of it: the frame's band runs
@@ -385,6 +406,40 @@ event; `intel-hid` reports the switch only on machines whose firmware calls
 them convertible (DMI chassis type 31 or 32), unless the module option
 `intel_hid.enable_sw_tablet_mode=1` asks for it. Without a switch, `hyperde
 tablet on` and `off` set the mode by hand.
+
+## Developer options
+
+The settings file's `[dev]` table holds what helps to try and debug the
+desktop and hyper-shell; none of it applies unless `enabled = true`.
+`hyperde dev` prints what a session gets: the `[dev]` table, the tablet mode
+held and the environment hyper-shell starts with (in a running Hyprland it
+also finds the built-in panel that plays a phone). The shell's options apply
+with a restart of hyper-shell (SUPER+SHIFT+B): HyperDE reads `[dev]` again
+whenever a service starts and gives them to it in its environment.
+`tablet_mode` and `verbose` take effect at the next login.
+
+- `tablet_mode`: `auto` (default) follows a convertible's tablet mode switch,
+  `on` and `off` hold tablet mode (see "Tablet mode").
+- `phone`, `phone_diagonal`, `phone_output`: a phone played on a screen, a
+  tablet's above all, so that the phone's layout is tried with real fingers:
+  hyper-shell lays the output out as a screen of `phone_diagonal` inches
+  (default 6.5, at most 7: one window at a time with no gaps, no frame but the
+  navigation handle's band, LatinIME's keyboard in the frame), through
+  `HYPER_SHELL_DISPLAYS`. `phone_output` names the output; empty, the first
+  built-in panel. Upright, a 10-inch tablet shows the phone about one and a
+  half times as large as a real one. The tablet mode is left as it is: a device
+  without a tablet mode switch also wants `tablet_mode = "on"` for the
+  on-screen keyboard.
+- `shell_dev`: hyper-shell's developer IPC (`HYPER_SHELL_DEV=1`): played swipes
+  and fingers (`navigation swipe` and `replay`, `appdrawer drag`), fake text
+  fields and the keyboard's taps (`keyboard fake`, `tap`, `typed`).
+- `shell_debug`: hyper-shell's overlay of what it knows about each screen
+  (`HYPER_SHELL_DEBUG=1`): its size in dp and size classes, the frame, the
+  panel and the dock.
+- `touch_first`: hyper-shell laid out for touch whatever the input devices are
+  (`HYPER_SHELL_INPUT`), to look at the touch layout without a touchscreen;
+  swipes still need a finger.
+- `verbose`: HyperDE's own log at the debug level.
 
 ## Automatic rotation
 

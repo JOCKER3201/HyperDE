@@ -136,7 +136,11 @@ hl.config({
 
 -- A finger resting on a touchscreen for half a second right-clicks where it
 -- rests, so context menus open without a mouse (patches/hyprland/0001;
--- long_press_time sets the wait in ms).
+-- long_press_time sets the wait in ms). Programs built on Chromium or Gecko
+-- (Chrome, Brave, Electron, Firefox) keep the finger, as Android's apps do:
+-- they select the word under it, with handles and a menu to copy it, or open
+-- their own menu (patches/hyprland/0007; long_press_native_selection = false
+-- gives them the right click as well).
 hl.config({
     input = {
         touchdevice = {
@@ -149,7 +153,8 @@ hl.config({
 -- Android's gesture navigation (patches/hyprland/0004, read by DMS's
 -- gestureNavigation plugin): up opens the app launcher, up and hold the window
 -- overview, along the edge the previous or next window. A tap near the edge
--- still reaches the window; bottom_swipe_touch_zone sets how near, in px.
+-- still reaches the window, and a finger resting there does not right-click
+-- it; bottom_swipe_touch_zone sets how near, in px.
 -- Some touchscreens see a finger swiped in off the bezel only a centimetre or
 -- two into the screen: a finger that comes in moving up quickly (past the
 -- touch slop within bottom_swipe_touch_fast_time, 30 ms) may go down as far as

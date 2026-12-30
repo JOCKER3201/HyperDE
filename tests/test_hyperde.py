@@ -12,6 +12,7 @@ import sys
 import tempfile
 import textwrap
 import time
+import types
 import unittest
 import unittest.mock
 
@@ -234,6 +235,15 @@ class ConfigTests(unittest.TestCase):
         self.assertNotIn("accessibility-bus", [s.name for s in hyperde.load_config(self.write("")).services])
         self.assertEqual(hyperde.load_config(self.dir / "missing.toml").shell, "dms")
 
+    def test_hyper_shell_rust_runs_without_mpvbackground(self):
+        config = hyperde.load_config(self.write('shell = "hyper-shell-rust"\n'))
+        self.assertEqual(config.shell, "hyper-shell-rust")
+        # It plays the video wallpaper and the screensaver itself.
+        self.assertEqual([(s.name, s.command[0]) for s in config.services], [("hyper-shell-rust", "hyper-shell-rust"), ("accessibility-bus", "dbus-send")])
+        path = self.dir / "rust" / "config.toml"
+        hyperde.set_shell(path, "hyper-shell-rust")
+        self.assertEqual(hyperde.load_config(path).shell, "hyper-shell-rust")
+
     def test_set_shell_writes_a_new_file(self):
         path = self.dir / "new" / "config.toml"
         hyperde.set_shell(path, "hyper-shell")
@@ -285,6 +295,187 @@ class ConfigTests(unittest.TestCase):
             with self.subTest(text=text):
                 with self.assertRaises(hyperde.ConfigError):
                     hyperde.load_config(self.write(text))
+
+
+class DevTests(unittest.TestCase):
+    """The developer options: the settings file's [dev] table."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = pathlib.Path(self.tmp.name)
+        self.env = unittest.mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(self.dir), "HOME": str(self.dir)})
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def load(self, text):
+        path = self.dir / "config.toml"
+        path.write_text(textwrap.dedent(text))
+        return hyperde.load_config(path)
+
+    def test_off_by_default(self):
+        config = hyperde.load_config(self.dir / "missing.toml")
+        self.assertEqual(config.dev, hyperde.DevConfig())
+        self.assertFalse(config.dev.enabled)
+        self.assertEqual(config.tablet_mode, "auto")
+        self.assertEqual(config.moved, [])
+
+    def test_options_apply_only_when_enabled(self):
+        config = self.load("""
+            [dev]
+            tablet_mode = "on"
+            phone = true
+            shell_dev = true
+        """)
+        self.assertEqual(config.tablet_mode, "auto", "not enabled: tablet mode follows the switch")
+        self.assertEqual(hyperde.dev_variables(config.dev, "eDP-1"), {})
+        config = self.load("""
+            [dev]
+            enabled = true
+            tablet_mode = "on"
+            phone = true
+            phone_diagonal = 6
+            phone_output = "DSI-1"
+            shell_dev = true
+            shell_debug = true
+            touch_first = true
+            verbose = true
+        """)
+        self.assertEqual(config.tablet_mode, "on")
+        self.assertEqual((config.dev.phone_diagonal, config.dev.phone_output), (6.0, "DSI-1"))
+        env = hyperde.dev_variables(config.dev, "DSI-1")
+        self.assertEqual(env["HYPER_SHELL_DEV"], "1")
+        self.assertEqual(env["HYPER_SHELL_DEBUG"], "1")
+        self.assertEqual(json.loads(env["HYPER_SHELL_INPUT"]), {"touch": True, "pointer": False, "keyboard": False})
+        self.assertEqual(json.loads(env["HYPER_SHELL_DISPLAYS"]), {"DSI-1": {"diagonal": 6.0}})
+        # No output to play the phone on: the shell gets no diagonal.
+        self.assertNotIn("HYPER_SHELL_DISPLAYS", hyperde.dev_variables(config.dev, ""))
+
+    def test_tablet_mode_at_the_top_is_still_read(self):
+        config = self.load("""
+            tablet_mode = "off"
+        """)
+        self.assertEqual(config.tablet_mode, "off")
+        self.assertEqual(config.moved, ["tablet_mode"])
+        config = self.load("""
+            tablet_mode = "off"
+            [dev]
+            enabled = true
+            tablet_mode = "on"
+        """)
+        self.assertEqual(config.tablet_mode, "on", "[dev] wins")
+
+    def test_bad_values(self):
+        for text, message in (
+            ("dev = 1", "must be a table"),
+            ("[dev]\nenabled = \"yes\"", "'enabled'"),
+            ("[dev]\ntablet_mode = \"sometimes\"", "'tablet_mode' must be one of"),
+            ("[dev]\nphone_diagonal = 10", "'phone_diagonal'"),
+            ("[dev]\nphone_diagonal = 0", "'phone_diagonal'"),
+            ("[dev]\nphone_diagonal = true", "'phone_diagonal'"),
+            ("[dev]\nphones = true", "unknown option 'phones'"),
+        ):
+            with self.subTest(text=text):
+                with self.assertRaises(hyperde.ConfigError) as caught:
+                    self.load(text)
+                self.assertIn(message, str(caught.exception))
+
+    def test_phone_output_is_the_built_in_panel_unless_named(self):
+        root = self.dir / "root"
+        root.mkdir()
+        config = self.load("""
+            [dev]
+            enabled = true
+            phone = true
+        """)
+        session = hyperde.Session(config, root, root)
+        session.instance = types.SimpleNamespace(signature="instance-1", wayland_socket="wayland-1")
+        monitors = json.dumps([{"name": "DP-1"}, {"name": "eDP-1"}])
+        result = subprocess.CompletedProcess(args=[], returncode=0, stdout=monitors, stderr="")
+        with unittest.mock.patch.object(hyperde.subprocess, "run", return_value=result) as run:
+            self.assertEqual(session.phone_output(), "eDP-1")
+            self.assertEqual(run.call_args.args[0][-2:], ["-j", "monitors"])
+        config.dev.phone_output = "HDMI-A-1"
+        with unittest.mock.patch.object(hyperde.subprocess, "run") as run:
+            self.assertEqual(session.phone_output(), "HDMI-A-1")
+            run.assert_not_called()
+        config.dev.phone = False
+        self.assertEqual(session.phone_output(), "")
+
+    def test_shell_options_are_read_anew_when_a_service_starts(self):
+        root = self.dir / "root"
+        root.mkdir()
+        config = self.load("""
+            [dev]
+            enabled = true
+            shell_debug = true
+            tablet_mode = "on"
+        """)
+        session = hyperde.Session(config, root, root)
+        session.instance = types.SimpleNamespace(signature="instance-1", wayland_socket="wayland-1")
+        self.assertEqual(session.service_env()["HYPER_SHELL_DEBUG"], "1")
+        config.path.write_text("[dev]\nenabled = true\nshell_dev = true\n")
+        env = session.service_env()
+        self.assertNotIn("HYPER_SHELL_DEBUG", env)
+        self.assertEqual(env["HYPER_SHELL_DEV"], "1")
+        self.assertEqual(session.tablet_mode, "on", "tablet mode stays as the session started")
+        config.path.write_text("[dev]\nenabled = maybe\n")
+        with self.assertLogs("hyperde", "WARNING"):
+            self.assertEqual(session.service_env()["HYPER_SHELL_DEBUG"], "1", "a broken file keeps the session's table")
+
+    def dev_command(self, text, **env):
+        path = self.dir / "config.toml"
+        path.write_text(text)
+        environ = {key: value for key, value in os.environ.items() if key != "HYPRLAND_INSTANCE_SIGNATURE"}
+        environ.update(env)
+        result = subprocess.run([sys.executable, str(SCRIPT), "--config", str(path), "dev"], capture_output=True, text=True, timeout=30, env=environ)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report, _, notes = result.stdout.partition("\n}\n")
+        return json.loads(report + "\n}"), notes
+
+    def test_dev_command_prints_what_the_session_gets(self):
+        report, notes = self.dev_command("[dev]\nenabled = true\nshell_debug = true\ntablet_mode = \"on\"\nphone = true\nphone_output = \"eDP-1\"\n")
+        self.assertEqual(report["dev"]["shell_debug"], True)
+        self.assertEqual(report["tablet_mode"], "on")
+        self.assertEqual(report["shell_environment"]["HYPER_SHELL_DEBUG"], "1")
+        self.assertEqual(json.loads(report["shell_environment"]["HYPER_SHELL_DISPLAYS"]), {"eDP-1": {"diagonal": 6.5}})
+        self.assertEqual(notes, "")
+
+    def test_dev_command_names_an_older_tablet_mode_and_a_disabled_table(self):
+        report, notes = self.dev_command("tablet_mode = \"on\"\n[dev]\nphone = true\n")
+        self.assertEqual(report["tablet_mode"], "on", "the top-level tablet_mode still holds")
+        self.assertEqual(report["shell_environment"], {})
+        self.assertIn("tablet_mode at the top of the settings file moved to [dev]", notes)
+        self.assertIn("enabled is false", notes)
+
+    def fake_hyprctl(self, monitors):
+        script = self.dir / "fake-hyprctl"
+        script.write_text("#!/bin/sh\ncat <<'END'\n" + json.dumps(monitors) + "\nEND\n")
+        script.chmod(0o755)
+        return f'hyprctl = ["{script}"]\n'
+
+    def test_dev_command_in_hyprland_finds_the_built_in_panel(self):
+        hyprctl = self.fake_hyprctl([{"name": "DP-1"}, {"name": "eDP-1"}])
+        report, notes = self.dev_command(hyprctl + "[dev]\nenabled = true\nphone = true\n", HYPRLAND_INSTANCE_SIGNATURE="instance-1")
+        self.assertEqual(json.loads(report["shell_environment"]["HYPER_SHELL_DISPLAYS"]), {"eDP-1": {"diagonal": 6.5}})
+        self.assertEqual(notes, "")
+        hyprctl = self.fake_hyprctl([{"name": "DP-1"}])
+        report, notes = self.dev_command(hyprctl + "[dev]\nenabled = true\nphone = true\n", HYPRLAND_INSTANCE_SIGNATURE="instance-1")
+        self.assertNotIn("HYPER_SHELL_DISPLAYS", report["shell_environment"])
+        self.assertIn("no output plays a phone", notes)
+
+    def test_settings_file_that_is_not_utf8_is_a_settings_error(self):
+        path = self.dir / "config.toml"
+        path.write_bytes(b"[dev]\nphone_output = \"\xff\"\n")
+        with self.assertRaises(hyperde.ConfigError):
+            hyperde.load_config(path)
+
+    def test_dev_command_outside_hyprland_says_where_the_phone_goes(self):
+        report, notes = self.dev_command("[dev]\nenabled = true\nphone = true\n")
+        self.assertNotIn("HYPER_SHELL_DISPLAYS", report["shell_environment"])
+        self.assertIn("first built-in panel", notes)
 
 
 class PrefixTests(unittest.TestCase):
@@ -340,6 +531,9 @@ class PrefixTests(unittest.TestCase):
 
             env = env_for("hyper-shell")
             self.assertEqual([env.get(name) for name in names], ["1", "1", "1"])
+            env = env_for("hyper-shell-rust")
+            self.assertEqual([env.get(name) for name in names], ["1", "1", "1"])
+            self.assertEqual(env["HYPERDE_SHELL"], "hyper-shell-rust")
             env = env_for("dms")
             self.assertEqual([env.get(name) for name in names], [None, None, None])
             # The login session's own values win.

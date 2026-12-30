@@ -40,21 +40,31 @@ hl.bind("Super_L", hl.dsp.exec_cmd("dms ipc call widget toggle keyboardShortcuts
 -- With hyper-shell as the desktop shell (`hyperde shell hyper-shell` and a new session; HyperDE tells Hyprland in
 -- $HYPERDE_SHELL), Android's keys call hyper-shell instead of the DMS keys above: Super alone for all apps (also
 -- Super+Space), Super+Tab for recent apps, Super+N for the notifications, Super+L to lock. A shell started again
--- takes the session lock back. The power key is left to the system.
-if os.getenv("HYPERDE_SHELL") == "hyper-shell" then
+-- takes the session lock back. The power key is left to the system. hyper-shell's port to Rust (`hyperde shell
+-- hyper-shell-rust`, for now) gets the same keys and rules; each shell answers its IPC through its own program.
+local hyper_shell = os.getenv("HYPERDE_SHELL")
+if hyper_shell == "hyper-shell" or hyper_shell == "hyper-shell-rust" then
     hl.config({ misc = { allow_session_lock_restore = true } })
 
     -- hyper-shell moves its surfaces itself, as Android does (the shade follows the finger, the overview's live tile
     -- shrinks out of the windows); a fade or pop-in of Hyprland's on top would show the windows through them.
     hl.layer_rule({ name = "hyper-shell-no-anim", match = { namespace = "^hyper-shell:.*$" }, no_anim = true })
+    -- hyper-shell raises its desktop and its frame over the windows, into the overlay layer (home, all apps, the
+    -- shade), where a surface moved later would be drawn above everything already there. Hyprland draws a lower order
+    -- above a higher one: the desktop stays under the frame, and both under the shell's other overlays (order 0).
+    hl.layer_rule({ name = "hyper-shell-desktop-order", match = { namespace = "^hyper-shell:wallpaper$" }, order = 2 })
+    hl.layer_rule({ name = "hyper-shell-frame-order", match = { namespace = "^hyper-shell:frame$" }, order = 1 })
+    -- The on-screen keyboard stays above the shell's other overlays, all apps opened after it included, so that it
+    -- can type into all apps' search.
+    hl.layer_rule({ name = "hyper-shell-keyboard-order", match = { namespace = "^hyper-shell:keyboard$" }, order = -1 })
 
     hl.unbind("SUPER + B")
-    hl.bind("SUPER + B", hl.dsp.exec_cmd("hyperde ctl hyper-shell toggle"), { description = "Toggle hyper-shell on/off" })
+    hl.bind("SUPER + B", hl.dsp.exec_cmd("hyperde ctl " .. hyper_shell .. " toggle"), { description = "Toggle hyper-shell on/off" })
     hl.unbind("SUPER + SHIFT + B")
-    hl.bind("SUPER + SHIFT + B", hl.dsp.exec_cmd("hyperde ctl hyper-shell restart"), { description = "Restart hyper-shell" })
+    hl.bind("SUPER + SHIFT + B", hl.dsp.exec_cmd("hyperde ctl " .. hyper_shell .. " restart"), { description = "Restart hyper-shell" })
 
     hl.unbind("Super_L")
-    hl.bind("Super_L", hl.dsp.exec_cmd("hyper-shell ipc shell drawer"), { release = true, description = "All apps" })
+    hl.bind("Super_L", hl.dsp.exec_cmd(hyper_shell .. " ipc shell drawer"), { release = true, description = "All apps" })
     for key, call in pairs({
         ["SUPER + space"] = { "shell drawer", "All apps" },
         ["SUPER + Tab"] = { "shell recents", "Recent apps" },
@@ -62,7 +72,7 @@ if os.getenv("HYPERDE_SHELL") == "hyper-shell" then
         ["SUPER + L"] = { "shell lock", "Lock the session" },
     }) do
         hl.unbind(key)
-        hl.bind(key, hl.dsp.exec_cmd("hyper-shell ipc " .. call[1]), { description = call[2] })
+        hl.bind(key, hl.dsp.exec_cmd(hyper_shell .. " ipc " .. call[1]), { description = call[2] })
     end
 end
 
